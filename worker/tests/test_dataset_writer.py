@@ -323,7 +323,10 @@ class TestNamesTheDatabaseCannotTake:
         while the job's success is being recorded. It must still end the job,
         because a job left ``processing`` is one nothing can settle later.
         """
-        monkeypatch.setattr(dataset_writer, "reject_unusable_names", lambda _data: None)
+        # Both, because the job processor checks the names before inference
+        # as well as the writer checking them before it writes.
+        for module in (dataset_writer, job_processor):
+            monkeypatch.setattr(module, "reject_unusable_names", lambda _data: None)
         parser.parse.return_value = two_tables_named("people", "people")
 
         with pytest.raises(IntegrityError, match="uq_dataset_tables_session_name"):
@@ -408,6 +411,84 @@ class TestACsvAllTheWayThrough:
         # Text columns record `string` rather than pandas' old `object`, which
         # is what holding the values as Arrow-backed strings names them.
         assert recorded == [("code", "string"), ("count", "Int64"), ("spare", "string")]
+
+
+class TestRecordingALinkNobodyDeclared:
+    """A CSV declares no links, so they are proposed from the values. This is
+    the whole way through: two real files, the real parser, the real job, and
+    the row that lands in PostgreSQL."""
+
+    FILES = {
+        "customers.csv": "id,name\n007,Alice\n042,Bob\n100,Chi\n",
+        "orders.csv": "order_id,customer_id\n10,007\n11,042\n12,007\n",
+    }
+
+    async def parse_the_files(
+        self,
+        stored_job: JobMessage,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        files: dict[str, str] | None = None,
+    ) -> None:
+        paths = []
+        for name, text in (files or self.FILES).items():
+            path = tmp_path / name
+            path.write_text(text, encoding="utf-8")
+            paths.append(str(path))
+        monkeypatch.setattr(job_processor, "parser_for", lambda _format: CsvParser())
+        monkeypatch.setattr(job_processor, "_load_work", _work_from(FileFormat.csv, paths))
+        await process_job(stored_job, attempt=1, is_final_attempt=False)
+
+    async def links_of(self, session_id) -> list:
+        async with session_factory() as db:
+            return list(
+                (
+                    await db.execute(
+                        select(DatasetRelationship).where(
+                            DatasetRelationship.session_id == session_id
+                        )
+                    )
+                ).scalars()
+            )
+
+    async def test_the_proposed_link_reaches_the_database(
+        self, stored_job: JobMessage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await self.parse_the_files(stored_job, tmp_path, monkeypatch)
+
+        links = await self.links_of(stored_job.session_id)
+
+        assert [
+            (link.from_table, link.from_column, link.to_table, link.to_column, link.type)
+            for link in links
+        ] == [("orders", "customer_id", "customers", "id", "INFERRED")]
+
+    async def test_the_link_is_recorded_as_proposed_not_declared(
+        self, stored_job: JobMessage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`cardinality` says what a source declared. Nothing here declared
+        anything, so it stays empty even though the values happen to show it."""
+        await self.parse_the_files(stored_job, tmp_path, monkeypatch)
+
+        link = (await self.links_of(stored_job.session_id))[0]
+
+        assert link.cardinality is None
+        assert link.name == "belongs to"
+
+    async def test_nothing_is_proposed_for_a_file_with_nothing_to_link(
+        self, stored_job: JobMessage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await self.parse_the_files(
+            stored_job,
+            tmp_path,
+            monkeypatch,
+            files={
+                "sales.csv": "year,amount\n2020,10\n2021,20\n2020,30\n",
+                "targets.csv": "year,goal\n2019,5\n2020,10\n2021,15\n",
+            },
+        )
+
+        assert await self.links_of(stored_job.session_id) == []
 
 
 class TestRecordingWhatTheKeysSaid:

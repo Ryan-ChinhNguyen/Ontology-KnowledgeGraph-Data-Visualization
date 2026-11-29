@@ -37,11 +37,23 @@ from app.core.storage import storage
 from app.errors import JobNotFoundError, PermanentJobError
 from app.parsers.base import NormalizedData
 from app.parsers.registry import parser_for
-from app.services.dataset_writer import StoredTable, record_tables, write_tables
+from app.services.dataset_writer import (
+    StoredTable,
+    record_tables,
+    reject_unusable_names,
+    write_tables,
+)
+from app.services.relation_inference import infer_relationships
 
 log = logging.getLogger(__name__)
 
 SETTLED_STATUSES = frozenset({JobStatus.done, JobStatus.failed})
+
+#: Formats that say nothing about how their tables relate. A SQL dump carries
+#: its own foreign keys, so proposing more would be arguing with its author;
+#: Parquet is in the same position as these two and is left out only because
+#: nobody has asked for it.
+INFERS_RELATIONSHIPS = frozenset({FileFormat.csv, FileFormat.json})
 
 
 class Outcome(enum.Enum):
@@ -200,6 +212,13 @@ def _parse_and_store(
     control back often enough for a heartbeat to get out.
     """
     normalized = parser_for(file_format).parse(paths)
+
+    # Checked here as well as inside the write, so that an upload the database
+    # cannot accept fails on its names rather than part-way through inference.
+    reject_unusable_names(normalized)
+    if file_format in INFERS_RELATIONSHIPS:
+        infer_relationships(normalized)
+
     # Written before the database is told about them, so a crash in between
     # leaves files that the next run overwrites rather than rows pointing at
     # files that were never written.
