@@ -29,9 +29,9 @@ Turn your data into a queryable knowledge graph — no graph expertise needed. P
 
 | Format | Extensions | Notes |
 |--------|------------|-------|
-| CSV | `.csv` | Header row required |
+| CSV | `.csv` | Header row required; values are read as written and given a number type only where that changes none of them, so a code like `007` stays `007` |
 | JSON | `.json` | Flat array and nested objects supported |
-| SQL Dump | `.sql` | DDL + DML |
+| SQL Dump | `.sql` | DDL, plus rows in either form `pg_dump` writes — `COPY` blocks or `INSERT` statements |
 | Parquet | `.parquet` | |
 
 ---
@@ -53,8 +53,9 @@ Files are also checked for exact duplicates via SHA-256 hash.
 
 The following aspects are validated during processing:
 
-- **Encoding** — UTF-8 required
+- **Encoding** — UTF-8 required. A file in another encoding is rejected on the first attempt rather than retried; its bytes are the same on every attempt.
 - **Structure** — header presence, column count consistency (CSV)
+- **Table names** — two files in one upload cannot produce a table of the same name. The name is what identifies a table within a session, so only one of them could be kept.
 
 ---
 
@@ -200,11 +201,15 @@ Both the API Service (write) and Worker Service (read) reference files via their
 
 An outage affects the two services differently.
 
-The **Worker** copes on its own. `connect_robust` retries with backoff, and RabbitMQ keeps durable messages through a restart, so the Worker pauses and then resumes where it left off. Nothing is required here.
+The **Worker** copes on its own, at startup and afterwards. A later outage is `connect_robust`'s to handle, which it does with backoff. The *first* connection is not — it either succeeds or raises — so the Worker retries that one itself, on the same interval. RabbitMQ keeps durable messages through a restart, so the Worker pauses and then resumes where it left off.
+
+The one failure it does not wait through is credentials the broker refuses. Those stay refused, and waiting on them would bury the real problem under a log line that reads like a broker still coming up.
 
 The **API** is the exposed side. Its upload writes rows to PostgreSQL and then publishes a job to RabbitMQ — two systems, no transaction spanning both. This is the **dual-write problem**: if the commit succeeds and the publish does not, the database records a job that nothing will ever run.
 
-That failure is observable today. When the broker was stopped mid-test, an upload committed its rows, failed to publish, and returned `503`. The session was left `queued` with no message behind it — and because a `queued` session cannot be deleted, and its content hash now blocks re-uploading the same file, that session was stuck with no way forward or back.
+That failure is observable today. When the broker was stopped mid-test, an upload committed its rows, failed to publish, and returned `503`. The session is left `queued` with no message behind it, and nothing will ever publish one.
+
+What that no longer means is stuck. Deleting a session asks whether a Worker is currently holding its job, not what the session's status says, so one left `queued` by a failed publish can be deleted and the file uploaded again. The job itself is still lost — recovering it without asking the user to do that is what the outbox below would add.
 
 #### Solution: Transactional Outbox *(analysed, not implemented in this version)*
 
@@ -247,7 +252,7 @@ WHERE status = 'queued'
   AND queued_at < now() - interval '5 minutes'
 ```
 
-Re-publishing these is safe for the same reason the relay is. This is the piece that recovers from cases nobody anticipated, including a bug in the relay itself, and it is the smallest useful step: it needs no schema change and removes the stuck state described above.
+Re-publishing these is safe for the same reason the relay is. This is the piece that recovers from cases nobody anticipated, including a bug in the relay itself, and it is the smallest useful step: it needs no schema change, and it recovers the lost job instead of leaving the user to delete the session and upload the file again.
 
 Worth watching alongside it: the number of jobs sitting in `queued`, and the depth of the dead-letter queue. Either one climbing is the earliest sign that dispatch has stalled.
 
@@ -321,7 +326,7 @@ cd api && alembic upgrade head
 
 ### Running the Services
 
-Three processes, each in its own terminal. Start RabbitMQ before the Worker — see the rough edges below.
+Three processes, each in its own terminal. The order does not matter: the Worker waits for RabbitMQ, and the API answers `503` from `/health/ready` until both backing services are up.
 
 ```bash
 cd api && python -m uvicorn app.main:app --reload --port 8000
@@ -357,7 +362,6 @@ cd worker && pytest
 
 ### Known Rough Edges
 
-- **The Worker exits if RabbitMQ is unreachable at startup.** `connect_robust` only reconnects once it has connected successfully at least once, so a failure on the very first attempt is fatal. The API does not share this problem — it starts regardless and reports `503` from `/health/ready` until the broker appears. Start the broker first, or restart the Worker after it comes up.
 - **Vite binds to `[::1]` only.** Use `http://localhost:5173`; `http://127.0.0.1:5173` will not connect.
 - **The API has to be running before the frontend is of any use.** Vite proxies `/api` to `http://127.0.0.1:8000`, so without it every request comes back as a proxy error.
 - **On Windows, `npm` may be missing from a Git Bash `PATH`** immediately after installing Node. Run it from PowerShell, or add `C:\Program Files\nodejs` to the `PATH`.
