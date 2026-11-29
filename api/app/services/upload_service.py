@@ -102,21 +102,44 @@ async def _prepare_files(files: list[UploadFile], db: AsyncSession) -> PreparedB
     return PreparedBatch(files=prepared, total_bytes=total_bytes)
 
 
-def _as_domain_error(error: IntegrityError, batch: PreparedBatch) -> ApiError:
+async def _as_domain_error(
+    error: IntegrityError, batch: PreparedBatch, db: AsyncSession
+) -> ApiError:
     """Translate a constraint violation into the rule the user broke.
 
-    The violated constraint is named in the driver's error, which is more
-    reliable than re-querying to work out what collided.
+    The driver's error names the constraint but not the row, and a batch holds
+    up to five files, so which file broke the rule has to be looked up. Naming
+    the first one was wrong four times in five.
+
+    A duplicate filename within one batch is already refused by validation and
+    the session id is new, so that constraint can only fire on a session id
+    that was used before -- where the batch's own first name is the only name
+    there is to offer.
     """
     detail = str(error.orig)
 
     if "uq_files_sha256_hash" in detail:
-        return DuplicateFileError(batch.files[0].filename)
+        return DuplicateFileError(await _already_stored(batch, db))
     if "uq_files_session_filename" in detail:
         return DuplicateFilenameError(batch.files[0].filename)
 
     log.error("Unmapped integrity error on upload: %s", detail)
     return UploadConflictError()
+
+
+async def _already_stored(batch: PreparedBatch, db: AsyncSession) -> str:
+    """The name of the file in this batch whose bytes are already on record.
+
+    Falls back to the first file's name if the lookup finds nothing: the
+    upload this one raced against may itself have been rolled back by the time
+    this runs, which leaves no row to point at.
+    """
+    by_hash = {item.sha256: item.filename for item in batch.files}
+    found = await db.execute(select(File.sha256_hash).where(File.sha256_hash.in_(by_hash)))
+    return next(
+        (by_hash[known] for known in found.scalars() if known in by_hash),
+        batch.files[0].filename,
+    )
 
 
 def _build_session(file_format: FileFormat, batch: PreparedBatch) -> Session:
@@ -167,11 +190,19 @@ async def process_upload(
 
     try:
         await db.commit()
-    except IntegrityError as error:
+    except Exception as error:
+        await db.rollback()
+        # The files were written before the rows that point at them, so a
+        # commit that does not land leaves files nothing can find -- and
+        # nothing can remove, since removing them goes through the session
+        # record that was never stored.
+        storage.delete(session.session_id)
+
         # A concurrent upload of the same bytes can pass the pre-check above and
         # only collide here, where the unique constraint settles it.
-        await db.rollback()
-        raise _as_domain_error(error, batch) from error
+        if isinstance(error, IntegrityError):
+            raise await _as_domain_error(error, batch, db) from error
+        raise
 
     log.info(
         "Upload stored: session_id=%s format=%s files=%d bytes=%d",

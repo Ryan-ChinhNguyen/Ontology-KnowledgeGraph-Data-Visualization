@@ -275,6 +275,84 @@ class TestTableGraph:
             ("orders#0", "customers#0")
         ]
 
+    async def test_says_so_when_a_neighbour_was_read_only_as_far_as_its_cap(
+        self,
+        client: AsyncClient,
+        db: AsyncMock,
+        storage: InMemoryStorage,
+        stored_session: MagicMock,
+    ) -> None:
+        """A row past the neighbour cap is never loaded, so the edge to it is
+        never drawn. Reporting that as complete was the worse half: the graph
+        looked like it said the order belongs to nobody."""
+        session_id = stored_session.session_id
+        orders = table_mock(session_id, "orders", row_count=1)
+        customers = table_mock(session_id, "customers", row_count=600)
+
+        write_parquet(
+            storage, orders.parquet_path, pd.DataFrame({"order_id": [10], "customer_id": [550]})
+        )
+        write_parquet(
+            storage,
+            customers.parquet_path,
+            pd.DataFrame({"customer_id": list(range(600)), "name": [f"c{n}" for n in range(600)]}),
+        )
+
+        db.get.return_value = orders
+        db.execute.side_effect = results(
+            [link_mock(session_id, "orders", "customers")],
+            [customers],
+        )
+
+        response = await client.get(f"/api/tables/{orders.table_id}/graph")
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["edges"] == []
+        assert body["truncated"] is True
+
+    async def test_two_keys_of_one_name_draw_two_edges(
+        self,
+        client: AsyncClient,
+        db: AsyncMock,
+        storage: InMemoryStorage,
+        stored_session: MagicMock,
+    ) -> None:
+        """Two foreign keys between the same tables are both named "belongs
+        to" by the parser. Identified by their label, two such edges between
+        one pair of rows looked like one edge declared twice, and one of them
+        was dropped."""
+        session_id = stored_session.session_id
+        orders = table_mock(session_id, "orders", row_count=1)
+        customers = table_mock(session_id, "customers", row_count=1)
+
+        write_parquet(
+            storage,
+            orders.parquet_path,
+            pd.DataFrame({"order_id": [10], "buyer_id": [1], "payer_id": [1]}),
+        )
+        write_parquet(
+            storage,
+            customers.parquet_path,
+            pd.DataFrame({"customer_id": [1], "name": ["Alice"]}),
+        )
+
+        db.get.return_value = orders
+        db.execute.side_effect = results(
+            [
+                link_mock(session_id, "orders", "customers", "buyer_id", "customer_id"),
+                link_mock(session_id, "orders", "customers", "payer_id", "customer_id"),
+            ],
+            [customers],
+        )
+
+        response = await client.get(f"/api/tables/{orders.table_id}/graph")
+
+        assert response.status_code == 200
+        edges = response.json()["edges"]
+        assert len(edges) == 2
+        assert len({edge["id"] for edge in edges}) == 2
+
     async def test_a_row_nothing_links_to_is_left_out(
         self,
         client: AsyncClient,

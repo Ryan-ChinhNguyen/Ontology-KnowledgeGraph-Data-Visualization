@@ -114,6 +114,63 @@ class TestProcessUpload:
 
         db.rollback.assert_awaited_once()
 
+    async def test_names_the_file_that_was_already_uploaded(
+        self, db: AsyncMock, storage: InMemoryStorage
+    ) -> None:
+        """Of five files, the error used to name whichever came first.
+
+        The driver's error names the constraint, not the row, so the file has
+        to be looked up -- otherwise the user is told to remove a file that is
+        not the problem.
+        """
+        duplicate = b"id,name\n3,carol\n"
+        files = [
+            upload("a.csv", b"id,name\n1,alice\n"),
+            upload("b.csv", b"id,name\n2,bob\n"),
+            upload("guilty.csv", duplicate),
+        ]
+        db.commit.side_effect = IntegrityError(
+            statement="INSERT INTO files ...",
+            params={},
+            orig=Exception('duplicate key value violates unique constraint "uq_files_sha256_hash"'),
+        )
+        # The lookup that follows the failure finds the hash already on record.
+        db.execute.return_value.scalars.return_value = [
+            hashlib.sha256(duplicate).hexdigest()
+        ]
+
+        with pytest.raises(DuplicateFileError, match="guilty.csv"):
+            await process_upload(files, db, storage)
+
+    async def test_removes_the_files_when_the_commit_does_not_land(
+        self, db: AsyncMock, storage: InMemoryStorage
+    ) -> None:
+        """Files are written before the rows that point at them, so a commit
+        that fails leaves files nothing can find -- and nothing can remove,
+        since removal goes through the session record that was never stored."""
+        db.commit.side_effect = OSError("the database went away")
+
+        with pytest.raises(OSError):
+            await process_upload([upload("people.csv")], db, storage)
+
+        assert storage.saved == {}
+        assert len(storage.deleted) == 1
+        db.rollback.assert_awaited_once()
+
+    async def test_removes_the_files_when_a_constraint_rejects_the_upload(
+        self, db: AsyncMock, storage: InMemoryStorage
+    ) -> None:
+        db.commit.side_effect = IntegrityError(
+            statement="INSERT INTO files ...",
+            params={},
+            orig=Exception('duplicate key value violates unique constraint "uq_files_sha256_hash"'),
+        )
+
+        with pytest.raises(DuplicateFileError):
+            await process_upload([upload("people.csv")], db, storage)
+
+        assert storage.saved == {}
+
     async def test_reports_a_filename_collision_as_a_conflict(
         self, db: AsyncMock, storage: InMemoryStorage
     ) -> None:

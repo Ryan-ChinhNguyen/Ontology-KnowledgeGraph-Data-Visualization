@@ -15,7 +15,6 @@ import logging
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import pandas as pd
 import sqlglot
@@ -30,6 +29,7 @@ from app.parsers.base import (
     Relationship,
     Table,
     foreign_key_names,
+    read_source_text,
 )
 
 log = logging.getLogger(__name__)
@@ -121,7 +121,7 @@ class SqlParser(BaseParser):
         copied: list[copy_data.CopyBlock] = []
 
         for path in file_paths:
-            sql, blocks = copy_data.split(Path(path).read_text(encoding="utf-8"))
+            sql, blocks = copy_data.split(read_source_text(path))
             copied.extend(blocks)
             statements = sqlglot.parse(
                 sql,

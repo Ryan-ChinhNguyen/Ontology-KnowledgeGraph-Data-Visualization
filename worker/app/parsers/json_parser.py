@@ -5,7 +5,7 @@ from typing import Any
 import pandas as pd
 
 from app.errors import FileContentError
-from app.parsers.base import BaseParser, Column, NormalizedData, Table
+from app.parsers.base import BaseParser, Column, NormalizedData, Table, read_source_text
 
 NESTED_KEY_SEPARATOR = "."
 
@@ -22,7 +22,7 @@ class JsonParser(BaseParser):
     def parse(self, file_paths: list[str]) -> NormalizedData:
         tables: list[Table] = []
         for path in file_paths:
-            document = json.loads(Path(path).read_text(encoding="utf-8"))
+            document = json.loads(read_source_text(path))
             tables.extend(self._to_tables(Path(path).stem, document))
         return NormalizedData(tables=tables)
 

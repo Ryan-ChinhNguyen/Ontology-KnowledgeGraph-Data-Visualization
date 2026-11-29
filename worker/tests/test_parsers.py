@@ -479,6 +479,55 @@ class TestSqlParser:
         assert SqlParser().parse([path]).tables == []
 
 
+class TestAFileInAnotherEncoding:
+    """A file that is not UTF-8 cannot be decoded on any attempt.
+
+    It used to raise ``UnicodeDecodeError`` straight out of the decoding call,
+    which is not a failure this service classifies, so it went round the retry
+    path three times before being parked. The bytes do not change in between.
+    """
+
+    #: An acute e as cp1252 writes it, which is not valid UTF-8.
+    LATIN1 = b"\xe9"
+
+    def write_bytes(self, tmp_path: Path, name: str, content: bytes) -> str:
+        path = tmp_path / name
+        path.write_bytes(content)
+        return str(path)
+
+    def test_a_csv_whose_rows_are_not_utf8(self, tmp_path: Path) -> None:
+        path = self.write_bytes(tmp_path, "latin.csv", b"id,name\n1,caf" + self.LATIN1 + b"\n")
+
+        with pytest.raises(FileContentError, match="not utf-8-sig text"):
+            CsvParser().parse([path])
+
+    def test_a_csv_whose_header_is_not_utf8(self, tmp_path: Path) -> None:
+        """The header is read before the rows, so this fails in a different
+        call than the one above."""
+        path = self.write_bytes(tmp_path, "latin.csv", b"id,caf" + self.LATIN1 + b"\n1,alice\n")
+
+        with pytest.raises(FileContentError, match="not utf-8-sig text"):
+            CsvParser().parse([path])
+
+    def test_a_json_file_that_is_not_utf8(self, tmp_path: Path) -> None:
+        path = self.write_bytes(
+            tmp_path, "latin.json", b'[{"name": "caf' + self.LATIN1 + b'"}]'
+        )
+
+        with pytest.raises(FileContentError, match="not utf-8 text"):
+            JsonParser().parse([path])
+
+    def test_a_dump_that_is_not_utf8(self, tmp_path: Path) -> None:
+        path = self.write_bytes(
+            tmp_path,
+            "latin.sql",
+            b"CREATE TABLE t (name text);\n-- caf" + self.LATIN1 + b"\n",
+        )
+
+        with pytest.raises(FileContentError, match="not utf-8 text"):
+            SqlParser().parse([path])
+
+
 class TestRegistry:
     @pytest.mark.parametrize(
         "file_format,expected",

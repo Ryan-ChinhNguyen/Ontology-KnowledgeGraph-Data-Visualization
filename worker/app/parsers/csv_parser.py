@@ -7,6 +7,7 @@ from pandas.api.extensions import ExtensionArray
 from pandas.errors import ParserWarning
 
 from app.errors import FileContentError
+from app.parsers.base import wrong_encoding
 from app.parsers.dataframe import DataFrameParser
 
 #: ``utf-8-sig`` strips the byte-order mark that Excel prepends when saving as
@@ -65,8 +66,15 @@ class CsvParser(DataFrameParser):
         self._delimiter = delimiter
 
     def read_frame(self, path: str) -> pd.DataFrame:
-        self._check_header(path, self._delimiter)
-        return _typed(self._read_as_written(path))
+        # pandas decodes the file itself, so a file in another encoding fails
+        # inside the read rather than before it.
+        try:
+            self._check_header(path, self._delimiter)
+            frame = self._read_as_written(path)
+        except UnicodeDecodeError as error:
+            raise wrong_encoding(path, CSV_ENCODING) from error
+
+        return _typed(frame)
 
     def _read_as_written(self, path: str) -> pd.DataFrame:
         try:
