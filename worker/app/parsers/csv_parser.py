@@ -127,6 +127,17 @@ class CsvParser(DataFrameParser):
         if any(not name or name.startswith(UNNAMED_PREFIX) for name in names):
             raise FileContentError(f"'{Path(path).name}' has a column with no name")
 
+        # One column means the delimiter never appeared. A file genuinely
+        # holding one column is possible, but it carries nothing to relate to
+        # anything else, and the far likelier reading is a semicolon- or
+        # tab-separated file read with the default comma -- which would turn
+        # every row into a single string and lose the structure silently.
+        if len(names) == 1:
+            raise FileContentError(
+                f"'{Path(path).name}' has only one column, so the delimiter "
+                f"'{delimiter}' did not appear in its header row"
+            )
+
         duplicates = {name for name in names if names.count(name) > 1}
         if duplicates:
             raise FileContentError(

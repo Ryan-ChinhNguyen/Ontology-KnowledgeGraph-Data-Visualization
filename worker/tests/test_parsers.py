@@ -65,6 +65,28 @@ class TestCsvParser:
         with pytest.raises(FileContentError, match="no name"):
             CsvParser().parse([path])
 
+    def test_rejects_a_file_with_only_one_column(self, tmp_path: Path) -> None:
+        """A comma that never appears in the header is far more often a file
+        written with another delimiter than a file genuinely holding one
+        column. Read with the wrong delimiter, every row becomes one long
+        string and the structure is gone with nothing to signal it.
+
+        The cost is real: a file that does hold one column is refused.
+        """
+        path = write(tmp_path, "single.csv", "id;name\n1;alice\n")
+
+        with pytest.raises(FileContentError, match="only one column"):
+            CsvParser().parse([path])
+
+    def test_accepts_that_same_file_once_the_delimiter_is_declared(
+        self, tmp_path: Path
+    ) -> None:
+        path = write(tmp_path, "single.csv", "id;name\n1;alice\n")
+
+        table = CsvParser(delimiter=";").parse([path]).tables[0]
+
+        assert [column.name for column in table.columns] == ["id", "name"]
+
     def test_rejects_repeated_column_names(self, tmp_path: Path) -> None:
         """pandas would silently rename the second to ``id.1``."""
         path = write(tmp_path, "dup.csv", "id,id\n1,2\n")
@@ -97,8 +119,8 @@ class TestCsvParser:
         assert records(table) == [{"a": 1, "b": 2, "c": None}]
 
     def test_reads_every_file_into_its_own_table(self, tmp_path: Path) -> None:
-        first = write(tmp_path, "customers.csv", "id\n1\n")
-        second = write(tmp_path, "orders.csv", "id\n9\n")
+        first = write(tmp_path, "customers.csv", "id,name\n1,alice\n")
+        second = write(tmp_path, "orders.csv", "id,name\n9,bob\n")
 
         tables = CsvParser().parse([first, second]).tables
 
@@ -129,11 +151,13 @@ class TestCsvValueTypes:
         """``NA``, ``NULL``, ``N/A`` and ``nan`` are pandas' default missing
         tokens and are also ordinary words. A whole column of them was read as
         empty."""
-        path = write(tmp_path, "words.csv", "note\nNA\nNULL\nN/A\nnan\n")
+        path = write(
+            tmp_path, "words.csv", "id,note\n1,NA\n2,NULL\n3,N/A\n4,nan\n"
+        )
 
         table = CsvParser().parse([path]).tables[0]
 
-        assert records(table) == [{"note": "NA"}, {"note": "NULL"}, {"note": "N/A"}, {"note": "nan"}]
+        assert [row["note"] for row in records(table)] == ["NA", "NULL", "N/A", "nan"]
 
     def test_one_gap_does_not_turn_a_column_of_integers_into_floats(
         self, tmp_path: Path
@@ -193,9 +217,11 @@ class TestCsvValueTypes:
     def test_keeps_a_value_python_would_read_as_a_different_number(
         self, tmp_path: Path, written: str, expected: str
     ) -> None:
-        path = write(tmp_path, "odd.csv", f"value\n{written}\n")
+        path = write(tmp_path, "odd.csv", f"id,value\n1,{written}\n")
 
-        assert records(CsvParser().parse([path]).tables[0]) == [{"value": expected}]
+        assert records(CsvParser().parse([path]).tables[0]) == [
+            {"id": 1, "value": expected}
+        ]
 
     def test_a_column_of_nothing_but_gaps_is_left_alone(self, tmp_path: Path) -> None:
         path = write(tmp_path, "empty.csv", "id,spare\n1,\n2,\n")
@@ -216,12 +242,12 @@ class TestCsvValueTypes:
     def test_one_bad_value_keeps_the_whole_column_as_text(self, tmp_path: Path) -> None:
         """A column is numbers or it is text. Half-converted would be worse
         than either."""
-        path = write(tmp_path, "mixed.csv", "id\n1\n2\n007\n")
+        path = write(tmp_path, "mixed.csv", "code,n\n1,1\n2,2\n007,3\n")
 
-        assert records(CsvParser().parse([path]).tables[0]) == [
-            {"id": "1"},
-            {"id": "2"},
-            {"id": "007"},
+        assert [row["code"] for row in records(CsvParser().parse([path]).tables[0])] == [
+            "1",
+            "2",
+            "007",
         ]
 
 
@@ -477,6 +503,33 @@ class TestSqlParser:
         path = write(tmp_path, "dump.sql", "INSERT INTO ghost (id) VALUES (1);")
 
         assert SqlParser().parse([path]).tables == []
+
+
+class TestAFileThatIsNotWhatItClaims:
+    """A file whose bytes cannot be what the extension says cannot become it
+    by being read again. Each of these came out of the library it was raised
+    in, which is not a failure this service classifies, so the job went round
+    the retry path three times before being parked."""
+
+    def test_json_that_is_not_json(self, tmp_path: Path) -> None:
+        path = write(tmp_path, "broken.json", '{"rows": [1, 2,')
+
+        with pytest.raises(FileContentError, match="not valid JSON"):
+            JsonParser().parse([path])
+
+    def test_a_parquet_file_that_is_really_a_csv(self, tmp_path: Path) -> None:
+        path = tmp_path / "really.parquet"
+        path.write_bytes(b"id,name\n1,alice\n")
+
+        with pytest.raises(FileContentError, match="not a Parquet file"):
+            ParquetParser().parse([str(path)])
+
+    def test_an_empty_parquet_file(self, tmp_path: Path) -> None:
+        path = tmp_path / "empty.parquet"
+        path.write_bytes(b"")
+
+        with pytest.raises(FileContentError, match="not a Parquet file"):
+            ParquetParser().parse([str(path)])
 
 
 class TestAFileInAnotherEncoding:

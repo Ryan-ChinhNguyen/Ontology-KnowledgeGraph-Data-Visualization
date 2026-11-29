@@ -22,9 +22,25 @@ class JsonParser(BaseParser):
     def parse(self, file_paths: list[str]) -> NormalizedData:
         tables: list[Table] = []
         for path in file_paths:
-            document = json.loads(read_source_text(path))
+            document = self._read_document(path)
             tables.extend(self._to_tables(Path(path).stem, document))
         return NormalizedData(tables=tables)
+
+    def _read_document(self, path: str) -> Any:
+        """The file as JSON, or a permanent failure if it is not JSON.
+
+        A syntax error is in the bytes, so every attempt finds it again.
+        Raised from the library it would have gone round the retry path three
+        times first, which costs three parses to learn what the first one
+        already knew.
+        """
+        text = read_source_text(path)
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as error:
+            raise FileContentError(
+                f"'{Path(path).name}' is not valid JSON: {error}"
+            ) from error
 
     def _to_tables(self, default_name: str, document: Any) -> list[Table]:
         if isinstance(document, list):
