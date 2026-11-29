@@ -3,10 +3,17 @@
 The dump is parsed, never executed: statements are turned into an AST and read
 for structure, so ``DROP``, ``TRUNCATE``, and shell escapes in an uploaded file
 have no effect beyond being skipped.
+
+Rows arrive in either of the two shapes ``pg_dump`` writes. Its default is a
+``COPY`` statement per table followed by tab-separated lines, which is not SQL
+and is lifted out of the file before the rest is parsed; ``--inserts`` writes
+one ``INSERT`` per row instead. Reading only the second meant accepting an
+ordinary dump and finding no rows in it.
 """
 
 import logging
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,6 +21,8 @@ import pandas as pd
 import sqlglot
 from sqlglot import expressions as exp
 
+from app.errors import FileContentError
+from app.parsers import copy_data
 from app.parsers.base import (
     BaseParser,
     Column,
@@ -26,6 +35,58 @@ from app.parsers.base import (
 log = logging.getLogger(__name__)
 
 DIALECT = "postgres"
+
+#: Declared types whose copied text reads as a number or a boolean. The dump
+#: states the type, so a value can be read as what the table says it is rather
+#: than guessed from its shape -- which is why ``007`` in a text column stays
+#: ``007`` here, where a CSV would lose it.
+INTEGER_TYPES = frozenset(
+    {
+        "smallint",
+        "integer",
+        "int",
+        "int2",
+        "int4",
+        "int8",
+        "bigint",
+        "smallserial",
+        "serial",
+        "bigserial",
+    }
+)
+FLOAT_TYPES = frozenset(
+    {"numeric", "decimal", "real", "double precision", "float", "float4", "float8"}
+)
+BOOLEAN_TYPES = frozenset({"boolean", "bool"})
+
+#: What ``COPY`` writes for true.
+COPY_TRUE = "t"
+
+
+def _base_type(declared: str) -> str:
+    """The type name without its parameters: ``numeric(10,2)`` is a numeric.
+
+    An array is deliberately not reduced to its element type. ``integer[]``
+    holds ``{1,2}``, which is not a number, so reading it as one would fail on
+    every row.
+    """
+    base = declared.split("(")[0].strip().lower()
+    return "" if base.endswith("]") else base
+
+
+def _as_number(value: str | None, as_type: Callable[[str], object]) -> object:
+    """Read a value the dump says is numeric.
+
+    A value that will not convert is kept as text rather than dropped: the
+    column's declared type turning out to be wrong about one value is no reason
+    to lose it.
+    """
+    if value is None:
+        return None
+    try:
+        return as_type(value)
+    except ValueError:
+        return value
 
 #: Statement types carrying no schema or row information. Skipping them also
 #: means a destructive statement is never interpreted.
@@ -57,15 +118,24 @@ class _ParseState:
 class SqlParser(BaseParser):
     def parse(self, file_paths: list[str]) -> NormalizedData:
         state = _ParseState()
+        copied: list[copy_data.CopyBlock] = []
 
         for path in file_paths:
+            sql, blocks = copy_data.split(Path(path).read_text(encoding="utf-8"))
+            copied.extend(blocks)
             statements = sqlglot.parse(
-                Path(path).read_text(encoding="utf-8"),
+                sql,
                 dialect=DIALECT,
                 error_level=sqlglot.ErrorLevel.WARN,
             )
             for statement in statements:
                 self._apply(statement, state)
+
+        # Read after every CREATE has been seen, so a block of rows whose
+        # table is declared later -- or in another of the uploaded files --
+        # still finds the columns to key its values by.
+        for block in copied:
+            self._read_copy(block, state)
 
         # Applied after every CREATE has been seen, so a foreign key declared
         # before its target table still resolves.
@@ -198,6 +268,54 @@ class SqlParser(BaseParser):
         schema = reference.find(exp.Schema)
         columns = [column.name for column in schema.expressions] if schema else []
         return target.name, COLUMN_SEPARATOR.join(columns)
+
+    def _read_copy(self, block: copy_data.CopyBlock, state: _ParseState) -> None:
+        """Attach a block of copied rows to an already-declared table.
+
+        Rows for a table with no ``CREATE`` are dropped, as with ``INSERT``:
+        without the column list there is nothing to key the values by.
+        """
+        target = state.tables.get(block.table)
+        if target is None:
+            log.warning("Skipping copied rows for undeclared table '%s'", block.table)
+            return
+
+        names = block.columns or state.declared_columns.get(block.table, [])
+        readers = [self._value_reader(target, name) for name in names]
+
+        for number, line in enumerate(block.lines, start=1):
+            values = copy_data.fields(line)
+            if len(values) != len(names):
+                # Reading the row anyway would pair values with the wrong
+                # columns, which is worse than refusing the file.
+                raise FileContentError(
+                    f"Row {number} copied into '{block.table}' has {len(values)} "
+                    f"value(s) where {len(names)} column(s) were named"
+                )
+            state.rows[block.table].append(
+                {name: read(value) for name, read, value in zip(names, readers, values)}
+            )
+
+    def _value_reader(self, table: Table, column: str) -> Callable[[str | None], object]:
+        """How one column's copied text is read, per the type the dump declares.
+
+        Everything copied arrives as text, so something has to decide what it
+        means. The declared type is in the same file, which makes guessing from
+        the value's shape unnecessary.
+        """
+        declared = next(
+            (candidate.inferred_type for candidate in table.columns if candidate.name == column),
+            UNKNOWN_TYPE,
+        )
+        base = _base_type(declared)
+
+        if base in INTEGER_TYPES:
+            return lambda value: _as_number(value, int)
+        if base in FLOAT_TYPES:
+            return lambda value: _as_number(value, float)
+        if base in BOOLEAN_TYPES:
+            return lambda value: None if value is None else value == COPY_TRUE
+        return lambda value: value
 
     def _read_insert(self, statement: exp.Insert, state: _ParseState) -> None:
         """Attach rows to an already-declared table.
