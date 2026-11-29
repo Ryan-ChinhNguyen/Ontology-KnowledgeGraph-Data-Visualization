@@ -207,6 +207,11 @@ async def build_table_graph(
         for other in (link.from_table, link.to_table)
         if other != table.name
     }
+    # A neighbour read only as far as its cap can leave a row the root table
+    # points at outside what was loaded, and the edge to it undrawn. That makes
+    # the graph partial as surely as hitting the edge cap does.
+    neighbour_cut_short = False
+
     if neighbour_names:
         found = await db.execute(
             select(DatasetTable).where(
@@ -215,9 +220,9 @@ async def build_table_graph(
             )
         )
         for record in found.scalars():
-            rows_by_table[record.name] = read_rows(
-                record, storage, offset=0, limit=NEIGHBOUR_ROW_CAP
-            )
+            neighbour_rows = read_rows(record, storage, offset=0, limit=NEIGHBOUR_ROW_CAP)
+            neighbour_cut_short |= record.row_count > len(neighbour_rows)
+            rows_by_table[record.name] = neighbour_rows
 
     edges: list[RowEdge] = []
     seen: set[str] = set()
@@ -267,7 +272,11 @@ async def build_table_graph(
         root_table=table.name,
         nodes=nodes,
         edges=edges,
-        truncated=capped or table.row_count > len(rows_by_table[table.name]),
+        truncated=(
+            capped
+            or neighbour_cut_short
+            or table.row_count > len(rows_by_table[table.name])
+        ),
     )
 
 
@@ -297,7 +306,11 @@ def _match(
         for target_id in index.get(key, ()):
             edges.append(
                 RowEdge(
-                    id=f"{source_id}|{target_id}|{label}",
+                    # Identified by the columns, not the label: two foreign
+                    # keys between the same pair of tables can both be named
+                    # "belongs to", and two such edges between the same pair of
+                    # rows would then look like one edge declared twice.
+                    id=f"{source_id}|{target_id}|{source_column}->{target_column}",
                     source=source_id,
                     target=target_id,
                     label=label,
