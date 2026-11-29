@@ -16,3 +16,8 @@ uploads/
 
 # Pytest
 .pytest_cache/
+
+# Editor and tooling
+.vscode/
+.idea/
+.claude/
