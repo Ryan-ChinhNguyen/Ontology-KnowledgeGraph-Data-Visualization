@@ -2,7 +2,11 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from aio_pika.exceptions import DeliveryError
+from aio_pika.exceptions import (
+    AMQPConnectionError,
+    DeliveryError,
+    ProbableAuthenticationError,
+)
 from ontology_shared.messaging import (
     DEAD_QUEUE,
     JOB_QUEUE,
@@ -13,6 +17,7 @@ from ontology_shared.messaging import (
 
 from app.core.config import settings
 from app.errors import FileContentError
+from app.messaging import consumer as consumer_module
 from app.messaging.consumer import JobConsumer
 from app.services.job_processor import JobResult, Outcome
 
@@ -334,3 +339,45 @@ class TestSubscriptionWatch:
             await consumer._watch_subscription()
 
         assert consumer._ensure_subscribed.await_count == 3
+
+
+class TestStartingBeforeTheBrokerIsUp:
+    """``connect_robust`` only reconnects a connection it already made.
+
+    The first attempt either succeeds or raises, so a worker started before
+    RabbitMQ was ready exited -- which under Compose, where both start
+    together, is the ordinary case.
+    """
+
+    async def test_keeps_trying_until_the_broker_answers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "reconnect_interval", 0)
+        connection = MagicMock()
+        attempts: list[str] = []
+
+        async def connect(url: str, **_kwargs: object) -> MagicMock:
+            attempts.append(url)
+            if len(attempts) < 3:
+                raise AMQPConnectionError("connection refused")
+            return connection
+
+        monkeypatch.setattr(consumer_module.aio_pika, "connect_robust", connect)
+
+        assert await JobConsumer()._connect() is connection
+        assert len(attempts) == 3
+
+    async def test_does_not_swallow_a_failure_that_is_not_the_connection(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Waiting forever on a broker that answered and refused is not
+        waiting for a broker that is not there yet."""
+        monkeypatch.setattr(settings, "reconnect_interval", 0)
+
+        async def connect(_url: str, **_kwargs: object) -> MagicMock:
+            raise ProbableAuthenticationError("access refused")
+
+        monkeypatch.setattr(consumer_module.aio_pika, "connect_robust", connect)
+
+        with pytest.raises(ProbableAuthenticationError):
+            await JobConsumer()._connect()

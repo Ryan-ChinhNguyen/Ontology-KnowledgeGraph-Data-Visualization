@@ -22,8 +22,18 @@ import logging
 from typing import Any
 
 import aio_pika
-from aio_pika.abc import AbstractIncomingMessage, AbstractRobustChannel, ConsumerTag
-from aio_pika.exceptions import DeliveryError
+from aio_pika.abc import (
+    AbstractIncomingMessage,
+    AbstractRobustChannel,
+    AbstractRobustConnection,
+    ConsumerTag,
+)
+from aio_pika.exceptions import (
+    AMQPConnectionError,
+    AuthenticationError,
+    DeliveryError,
+    ProbableAuthenticationError,
+)
 from ontology_shared.messaging import (
     DEAD_QUEUE,
     JOB_QUEUE,
@@ -39,6 +49,12 @@ from app.services.job_processor import Outcome, process_job
 
 log = logging.getLogger(__name__)
 
+#: Connection failures that waiting cannot fix. Both are AMQPConnectionError
+#: subclasses, so they would otherwise be retried forever -- and credentials
+#: the broker has refused stay refused, with the real problem hidden behind a
+#: log line that reads like a broker still coming up.
+UNRECOVERABLE_CONNECTION_ERRORS = (AuthenticationError, ProbableAuthenticationError)
+
 
 class JobConsumer:
     def __init__(self, max_attempts: int = settings.max_retry_attempts) -> None:
@@ -53,12 +69,7 @@ class JobConsumer:
         ``connect_robust`` reconnects on its own after a broker outage, so a
         RabbitMQ restart pauses the worker instead of stopping it.
         """
-        connection = await aio_pika.connect_robust(
-            settings.rabbitmq_url,
-            reconnect_interval=settings.reconnect_interval,
-        )
-
-        async with connection:
+        async with await self._connect():
             self._channel = await connection.channel(
                 publisher_confirms=True,
                 on_return_raises=True,
@@ -74,6 +85,35 @@ class JobConsumer:
                 await asyncio.Future()
             finally:
                 watch.cancel()
+
+    async def _connect(self) -> AbstractRobustConnection:
+        """Wait for the broker instead of exiting if it is not up yet.
+
+        ``connect_robust`` only reconnects a connection it has already made;
+        the first attempt either succeeds or raises. A worker started before
+        RabbitMQ was ready therefore exited -- which under Compose, where both
+        start together, is the ordinary case rather than an unusual one.
+
+        There is no attempt limit on a broker that is not answering: it is
+        either still starting or pointed at the wrong host, and waiting is
+        what the operator can see in the log and fix. A broker that answered
+        and refused the credentials is a different matter and is raised.
+        """
+        while True:
+            try:
+                return await aio_pika.connect_robust(
+                    settings.rabbitmq_url,
+                    reconnect_interval=settings.reconnect_interval,
+                )
+            except UNRECOVERABLE_CONNECTION_ERRORS:
+                raise
+            except AMQPConnectionError as error:
+                log.warning(
+                    "RabbitMQ is not reachable (%s); retrying in %ds",
+                    error,
+                    settings.reconnect_interval,
+                )
+                await asyncio.sleep(settings.reconnect_interval)
 
     async def _watch_subscription(self) -> None:
         while True:
