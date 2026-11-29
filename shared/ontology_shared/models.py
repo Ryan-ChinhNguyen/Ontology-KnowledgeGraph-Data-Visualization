@@ -10,6 +10,7 @@ import uuid
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     Enum,
@@ -182,6 +183,16 @@ class DatasetColumn(Base):
     name: Mapped[str] = mapped_column(String(255))
     position: Mapped[int] = mapped_column(Integer)
     inferred_type: Mapped[str] = mapped_column(String(64))
+    #: What the source declared about this column as a key. Only a SQL dump
+    #: says anything, so false means "not stated" rather than "not a key" --
+    #: and ``is_unique`` is true only where the column is unique on its own,
+    #: never because it is one part of a composite key.
+    is_primary_key: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    is_unique: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
 
     table: Mapped["DatasetTable"] = relationship(back_populates="columns")
 
@@ -212,6 +223,11 @@ class DatasetRelationship(Base):
     #: request that produced them.
     name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     inverse_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: How many source rows can point at one target row, where the source's
+    #: own keys settle it: ``ONE_TO_ONE`` when the link's columns are declared
+    #: unique, ``MANY_TO_ONE`` when they are not. Null where the source
+    #: declared no keys at all and therefore does not say.
+    cardinality: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class Job(Base):

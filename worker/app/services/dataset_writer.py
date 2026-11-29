@@ -36,13 +36,23 @@ NAME_LIMIT = 255
 
 
 @dataclass(frozen=True)
+class StoredColumn:
+    """A column as it will be recorded, with what the source said about it."""
+
+    name: str
+    inferred_type: str
+    is_primary_key: bool
+    is_unique: bool
+
+
+@dataclass(frozen=True)
 class StoredTable:
     """A table whose rows are written and which is ready to be recorded."""
 
     name: str
     row_count: int
     parquet_path: str
-    columns: list[tuple[str, str]]
+    columns: list[StoredColumn]
 
 
 def write_tables(
@@ -121,7 +131,15 @@ def _write_table(
         name=table.name,
         row_count=table.row_count,
         parquet_path=location,
-        columns=[(column.name, column.inferred_type) for column in table.columns],
+        columns=[
+            StoredColumn(
+                name=column.name,
+                inferred_type=column.inferred_type,
+                is_primary_key=column.is_primary_key,
+                is_unique=column.is_unique,
+            )
+            for column in table.columns
+        ],
     )
 
 
@@ -153,8 +171,14 @@ async def record_tables(
             parquet_path=table.parquet_path,
         )
         record.columns = [
-            DatasetColumn(name=name, position=position, inferred_type=inferred_type)
-            for position, (name, inferred_type) in enumerate(table.columns)
+            DatasetColumn(
+                name=column.name,
+                position=position,
+                inferred_type=column.inferred_type,
+                is_primary_key=column.is_primary_key,
+                is_unique=column.is_unique,
+            )
+            for position, column in enumerate(table.columns)
         ]
         db.add(record)
 
@@ -183,6 +207,7 @@ async def record_tables(
                     type=link.type,
                     from_column=link.from_column or None,
                     to_column=link.to_column or None,
+                    cardinality=link.cardinality or None,
                     name=link.name or None,
                     inverse_name=link.inverse_name or None,
                 )

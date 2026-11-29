@@ -14,7 +14,7 @@ ordinary dump and finding no rows in it.
 import logging
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pandas as pd
 import sqlglot
@@ -23,6 +23,8 @@ from sqlglot import expressions as exp
 from app.errors import FileContentError
 from app.parsers import copy_data
 from app.parsers.base import (
+    MANY_TO_ONE,
+    ONE_TO_ONE,
     BaseParser,
     Column,
     NormalizedData,
@@ -113,6 +115,21 @@ class _ParseState:
     #: Rows per table, gathered as the INSERTs are read and turned into frames
     #: once every statement has been seen.
     rows: dict[str, list[dict]] = field(default_factory=lambda: defaultdict(list))
+    #: Each table's declared unique column sets, the primary key among them, as
+    #: tuples in the order the constraint listed them. Kept as sets rather than
+    #: as per-column flags because a composite key guarantees nothing about its
+    #: columns one at a time: ``UNIQUE (a, b)`` leaves both free to repeat.
+    unique_sets: dict[str, set[tuple[str, ...]]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    #: Which tables declared a key at all. A table that declared none is not a
+    #: table whose columns are all non-unique -- it is one the dump says nothing
+    #: about, and that difference is what keeps a cardinality honest.
+    tables_with_keys: set[str] = field(default_factory=set)
+    #: Each table's primary key, which is the one unique set that also says
+    #: what identifies a row. Kept apart from the others because that is the
+    #: part a later stage reasons about.
+    primary_keys: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 class SqlParser(BaseParser):
@@ -137,12 +154,15 @@ class SqlParser(BaseParser):
         for block in copied:
             self._read_copy(block, state)
 
-        # Applied after every CREATE has been seen, so a foreign key declared
-        # before its target table still resolves.
+        self._mark_key_columns(state)
+
+        # Applied after every CREATE and ALTER has been seen, so a foreign key
+        # declared before its target table still resolves -- and so the keys
+        # that decide its cardinality have all been read.
         for relationship in state.foreign_keys:
             table = state.tables.get(relationship.from_table)
             if table is not None:
-                table.relationships.append(relationship)
+                table.relationships.append(self._with_cardinality(relationship, state))
 
         for name, table in state.tables.items():
             # An explicit column list keeps a table that was declared but never
@@ -158,25 +178,25 @@ class SqlParser(BaseParser):
             return
 
         if isinstance(statement, exp.Create) and isinstance(statement.this, exp.Schema):
-            table = self._read_create(statement, state.foreign_keys)
+            table = self._read_create(statement, state)
             state.tables[table.name] = table
             state.declared_columns[table.name] = [column.name for column in table.columns]
             return
 
         if isinstance(statement, exp.Alter):
-            self._read_alter(statement, state.foreign_keys)
+            self._read_alter(statement, state)
             return
 
         if isinstance(statement, exp.Insert):
             self._read_insert(statement, state)
 
-    def _read_alter(self, statement: exp.Alter, foreign_keys: list[Relationship]) -> None:
-        """Take the foreign keys out of ``ALTER TABLE ... ADD CONSTRAINT``.
+    def _read_alter(self, statement: exp.Alter, state: _ParseState) -> None:
+        """Take the constraints out of ``ALTER TABLE ... ADD CONSTRAINT``.
 
         This is the form ``pg_dump`` writes: the tables are created first and
-        their foreign keys added afterwards, so skipping ALTER outright would
-        lose every relationship a real dump declares. Only the constraint is
-        read — as everywhere else here, nothing is executed.
+        their keys added afterwards, so skipping ALTER outright would lose
+        every primary key and foreign key a real dump declares. Only the
+        constraint is read — as everywhere else here, nothing is executed.
         """
         table = statement.this
         if not isinstance(table, exp.Table):
@@ -185,9 +205,11 @@ class SqlParser(BaseParser):
         for constraint in statement.find_all(exp.ForeignKey):
             link = self._foreign_key(table.name, constraint)
             if link is not None:
-                foreign_keys.append(link)
+                state.foreign_keys.append(link)
 
-    def _read_create(self, statement: exp.Create, foreign_keys: list[Relationship]) -> Table:
+        self._read_declared_keys(table.name, statement, state)
+
+    def _read_create(self, statement: exp.Create, state: _ParseState) -> Table:
         schema: exp.Schema = statement.this
         table_name = schema.this.name
 
@@ -195,15 +217,119 @@ class SqlParser(BaseParser):
         for definition in schema.expressions:
             if isinstance(definition, exp.ColumnDef):
                 columns.append(Column(name=definition.name, inferred_type=self._type_of(definition)))
+                self._read_inline_key(table_name, definition, state)
                 inline = self._inline_foreign_key(table_name, definition)
                 if inline is not None:
-                    foreign_keys.append(inline)
+                    state.foreign_keys.append(inline)
             elif isinstance(definition, exp.ForeignKey):
                 link = self._foreign_key(table_name, definition)
                 if link is not None:
-                    foreign_keys.append(link)
+                    state.foreign_keys.append(link)
 
+        self._read_declared_keys(table_name, statement, state)
         return Table(name=table_name, columns=columns)
+
+    def _read_inline_key(
+        self, table: str, definition: exp.ColumnDef, state: _ParseState
+    ) -> None:
+        """Read ``id integer PRIMARY KEY`` and ``email text UNIQUE``.
+
+        Declared on the column, so the constraint lists no columns of its own
+        and the column it sits on is the whole key.
+        """
+        for constraint in definition.constraints:
+            if isinstance(constraint.kind, exp.PrimaryKeyColumnConstraint):
+                self._add_primary_key(table, [definition.name], state)
+            elif isinstance(constraint.kind, exp.UniqueColumnConstraint):
+                self._add_unique(table, [definition.name], state)
+
+    def _read_declared_keys(
+        self, table: str, statement: exp.Expression, state: _ParseState
+    ) -> None:
+        """Read the key constraints that list their own columns.
+
+        Four forms reach here: ``PRIMARY KEY (a, b)`` and ``UNIQUE (a)`` on the
+        table, the same two wrapped in ``CONSTRAINT <name> ...``, and both again
+        as ``ALTER TABLE ... ADD CONSTRAINT``, which is what ``pg_dump`` writes.
+        Searching the statement covers all four, because the wrapper does not
+        change the node inside it.
+
+        A primary key keeps its columns in ``expressions``; a unique constraint
+        keeps them one level down, under ``this``. A ``UniqueColumnConstraint``
+        with nothing under ``this`` is the inline form, read on the column.
+        """
+        for key in statement.find_all(exp.PrimaryKey):
+            self._add_primary_key(table, [column.name for column in key.expressions], state)
+
+        for unique in statement.find_all(exp.UniqueColumnConstraint):
+            listed = unique.this
+            if listed is None:
+                continue
+            self._add_unique(
+                table, [column.name for column in getattr(listed, "expressions", [])], state
+            )
+
+    def _add_unique(self, table: str, columns: list[str], state: _ParseState) -> None:
+        if not columns:
+            return
+        state.unique_sets[table].add(tuple(columns))
+        state.tables_with_keys.add(table)
+
+    def _add_primary_key(self, table: str, columns: list[str], state: _ParseState) -> None:
+        """A primary key is a unique set, and also the table's identity."""
+        if not columns:
+            return
+        state.primary_keys[table] = tuple(columns)
+        self._add_unique(table, columns, state)
+
+    def _mark_key_columns(self, state: _ParseState) -> None:
+        """Flag each column with what the dump declared about it.
+
+        The two flags are deliberately not symmetric. A column is marked part
+        of the primary key whenever it appears in one, composite or not,
+        because taking part in the table's identity is true of each column in
+        it. A column is marked unique only where it is a key *on its own*:
+        ``UNIQUE (a, b)`` constrains the pair and leaves either column free to
+        repeat, so flagging both would claim more than the dump says.
+        """
+        for name, table in state.tables.items():
+            unique_alone = {
+                columns[0] for columns in state.unique_sets.get(name, ()) if len(columns) == 1
+            }
+            in_primary_key = set(state.primary_keys.get(name, ()))
+            if not unique_alone and not in_primary_key:
+                continue
+
+            table.columns = [
+                replace(
+                    column,
+                    is_unique=column.name in unique_alone,
+                    is_primary_key=column.name in in_primary_key,
+                )
+                for column in table.columns
+            ]
+
+    def _with_cardinality(self, link: Relationship, state: _ParseState) -> Relationship:
+        """Settle how many source rows can point at one target row, and rename.
+
+        The answer comes from the source table's own keys. If the foreign key's
+        columns are a declared unique set, at most one row can hold any given
+        value. If the table declared keys and these columns are not among them,
+        the value may repeat. If it declared none, the dump does not say, and
+        the cardinality is left empty rather than assumed.
+        """
+        columns = tuple(link.from_column.split(COLUMN_SEPARATOR)) if link.from_column else ()
+        unique = bool(columns) and columns in state.unique_sets.get(link.from_table, set())
+
+        if unique:
+            cardinality = ONE_TO_ONE
+        elif link.from_table in state.tables_with_keys:
+            cardinality = MANY_TO_ONE
+        else:
+            cardinality = ""
+
+        name, inverse_name = foreign_key_names(link.from_column, link.to_table, one_to_one=unique)
+        return replace(link, cardinality=cardinality, name=name, inverse_name=inverse_name)
 
     def _type_of(self, definition: exp.ColumnDef) -> str:
         kind = definition.args.get("kind")
