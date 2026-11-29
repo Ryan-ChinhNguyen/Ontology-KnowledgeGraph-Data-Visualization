@@ -24,6 +24,7 @@ from app.core.database import session_factory
 from app.core.storage import storage
 from app.errors import FileContentError
 from app.parsers.csv_parser import CsvParser
+from app.parsers.sql_parser import SqlParser
 from app.parsers.base import Column, NormalizedData, Relationship, Table
 from app.services import dataset_writer, job_processor
 from app.services.job_processor import Outcome, process_job
@@ -407,6 +408,67 @@ class TestACsvAllTheWayThrough:
         # Text columns record `string` rather than pandas' old `object`, which
         # is what holding the values as Arrow-backed strings names them.
         assert recorded == [("code", "string"), ("count", "Int64"), ("spare", "string")]
+
+
+class TestRecordingWhatTheKeysSaid:
+    """The keys are read so a later stage can use them, which means they have
+    to survive the trip into the database."""
+
+    DUMP = (
+        "CREATE TABLE people (id integer PRIMARY KEY, email text UNIQUE, note text);\n"
+        "CREATE TABLE orders (id integer PRIMARY KEY, person_id integer);\n"
+        "ALTER TABLE ONLY public.orders\n"
+        "    ADD CONSTRAINT orders_person_fk FOREIGN KEY (person_id) REFERENCES public.people(id);\n"
+    )
+
+    async def parse_the_dump(
+        self, stored_job: JobMessage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        source = tmp_path / "dump.sql"
+        source.write_text(self.DUMP, encoding="utf-8")
+        monkeypatch.setattr(job_processor, "parser_for", lambda _format: SqlParser())
+        monkeypatch.setattr(
+            job_processor, "_load_work", _work_from(FileFormat.sql, [str(source)])
+        )
+        await process_job(stored_job, attempt=1, is_final_attempt=False)
+
+    async def test_records_which_columns_the_dump_declared_as_keys(
+        self, stored_job: JobMessage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await self.parse_the_dump(stored_job, tmp_path, monkeypatch)
+
+        people = next(
+            table for table in await tables_of(stored_job.session_id) if table.name == "people"
+        )
+        recorded = [
+            (column.name, column.is_primary_key, column.is_unique)
+            for column in await columns_of(people.table_id)
+        ]
+        assert recorded == [
+            ("id", True, True),
+            ("email", False, True),
+            ("note", False, False),
+        ]
+
+    async def test_records_the_cardinality_the_keys_imply(
+        self, stored_job: JobMessage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await self.parse_the_dump(stored_job, tmp_path, monkeypatch)
+
+        async with session_factory() as db:
+            links = list(
+                (
+                    await db.execute(
+                        select(DatasetRelationship).where(
+                            DatasetRelationship.session_id == stored_job.session_id
+                        )
+                    )
+                ).scalars()
+            )
+
+        assert [(link.cardinality, link.inverse_name) for link in links] == [
+            ("MANY_TO_ONE", "has many person")
+        ]
 
 
 class TestWhereTheRowsLand:

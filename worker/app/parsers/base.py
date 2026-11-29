@@ -47,6 +47,21 @@ def wrong_encoding(path: str, encoding: str) -> FileContentError:
 class Column:
     name: str
     inferred_type: str
+    #: Whether the source declared this column as a key. Only a SQL dump says
+    #: so; for the other formats both stay false, which means "not stated"
+    #: rather than "not a key".
+    is_primary_key: bool = False
+    #: True only where the column is unique *on its own*. A column that is one
+    #: part of a composite key is not, because the guarantee belongs to the
+    #: combination and says nothing about this column's values.
+    is_unique: bool = False
+
+
+#: What a foreign key's own columns say about how many rows can point at one
+#: target row. ``MANY_TO_ONE`` is the ordinary case; ``ONE_TO_ONE`` is where
+#: the source declares those columns unique, so at most one row can.
+ONE_TO_ONE = "ONE_TO_ONE"
+MANY_TO_ONE = "MANY_TO_ONE"
 
 
 @dataclass(frozen=True)
@@ -70,13 +85,20 @@ class Relationship:
     #: proposes it, and that name has to survive.
     name: str = ""
     inverse_name: str = ""
+    #: ``ONE_TO_ONE`` or ``MANY_TO_ONE`` where the source's keys settle it,
+    #: empty where they do not. Empty is a real answer: a table that declares
+    #: no key at all says nothing about how many of its rows can share a value,
+    #: and guessing there is what this field exists to stop.
+    cardinality: str = ""
 
 
 def _singular(word: str) -> str:
     return word[:-1] if len(word) > 2 and word.endswith("s") else word
 
 
-def foreign_key_names(from_column: str, to_table: str) -> tuple[str, str]:
+def foreign_key_names(
+    from_column: str, to_table: str, *, one_to_one: bool = False
+) -> tuple[str, str]:
     """Read a foreign key as a phrase, forwards and backwards.
 
     A foreign key always means the same thing — the row holding it belongs to
@@ -84,10 +106,16 @@ def foreign_key_names(from_column: str, to_table: str) -> tuple[str, str]:
     them. Where the column names a role the target table does not, such as
     ``manager_id`` pointing at ``employees``, that role is worth keeping.
 
+    The backwards phrase is the one the keys change. ``has many`` was written
+    for every link because nothing here knew any better; where the dump
+    declares the key's own columns unique, at most one row can point back, and
+    the phrase says ``has one``.
+
     This is deliberately mechanical. Naming a relation well is a question about
     meaning, and that is the ontology stage's job; these are the names it will
     replace, not compete with.
     """
+    has = "has one" if one_to_one else "has many"
     lowered = from_column.lower()
 
     # Only a ``_id`` suffix, or the bare word, marks a column as naming a role.
@@ -98,11 +126,11 @@ def foreign_key_names(from_column: str, to_table: str) -> tuple[str, str]:
     elif lowered.endswith("_id"):
         role = lowered[: -len("_id")]
     else:
-        return "belongs to", "has many"
+        return "belongs to", has
 
     if not role or _singular(role) == _singular(to_table.lower()):
-        return "belongs to", "has many"
-    return f"belongs to {role}", f"has many {role}"
+        return "belongs to", has
+    return f"belongs to {role}", f"{has} {role}"
 
 
 @dataclass
