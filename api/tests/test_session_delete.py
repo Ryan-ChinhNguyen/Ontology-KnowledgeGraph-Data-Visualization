@@ -13,6 +13,12 @@ FINISHED = [SessionStatus.ready, SessionStatus.failed]
 UNFINISHED = [SessionStatus.uploading, SessionStatus.queued, SessionStatus.processing]
 
 
+def held_by_a_worker(db: AsyncMock, held: bool) -> None:
+    """What the claim lookup finds: a live claim on one of the session's jobs,
+    or none."""
+    db.execute.return_value.first.return_value = MagicMock() if held else None
+
+
 class TestDeleteEndpoint:
     @pytest.mark.parametrize("status", FINISHED)
     async def test_removes_a_finished_session(
@@ -32,7 +38,7 @@ class TestDeleteEndpoint:
         db.commit.assert_awaited_once()
 
     @pytest.mark.parametrize("status", UNFINISHED)
-    async def test_refuses_while_the_worker_may_still_need_the_files(
+    async def test_refuses_while_a_worker_holds_the_job(
         self,
         client: AsyncClient,
         db: AsyncMock,
@@ -41,12 +47,37 @@ class TestDeleteEndpoint:
     ) -> None:
         stored_session.status = status
         db.get.return_value = stored_session
+        held_by_a_worker(db, True)
 
         response = await client.delete(f"/api/sessions/{stored_session.session_id}")
 
         assert response.status_code == 409
         assert status.value in response.json()["detail"]
         db.delete.assert_not_awaited()
+
+    @pytest.mark.parametrize("status", UNFINISHED)
+    async def test_removes_an_unfinished_session_no_worker_holds(
+        self,
+        client: AsyncClient,
+        db: AsyncMock,
+        stored_session: MagicMock,
+        status: SessionStatus,
+    ) -> None:
+        """The way out of a session that reads as busy for good.
+
+        A worker that died mid-parse, or a job whose message never reached the
+        queue, leaves one of these. Refusing on the status alone made it
+        permanent: not deletable, and its files' hashes blocking a fresh
+        upload of the same data.
+        """
+        stored_session.status = status
+        db.get.return_value = stored_session
+        held_by_a_worker(db, False)
+
+        response = await client.delete(f"/api/sessions/{stored_session.session_id}")
+
+        assert response.status_code == 204
+        db.delete.assert_awaited_once_with(stored_session)
 
     async def test_returns_404_for_an_unknown_session(
         self, client: AsyncClient, db: AsyncMock
@@ -106,16 +137,36 @@ class TestDeleteService:
         db.delete.assert_not_awaited()
         db.commit.assert_not_awaited()
 
-    async def test_raises_for_an_unfinished_session(
+    async def test_raises_while_a_worker_holds_the_job(
         self, db: AsyncMock, storage: InMemoryStorage, stored_session: MagicMock
     ) -> None:
         stored_session.status = SessionStatus.processing
         db.get.return_value = stored_session
+        held_by_a_worker(db, True)
 
         with pytest.raises(SessionInUseError):
             await delete_session(stored_session.session_id, db, storage)
 
         assert storage.deleted == []
+
+    async def test_asks_only_about_claims_that_have_not_run_out(
+        self, db: AsyncMock, storage: InMemoryStorage, stored_session: MagicMock
+    ) -> None:
+        """The lease is compared against the database's clock, not the API's.
+
+        Both services decide what a held job is from the same ``now()``, so a
+        host whose clock has drifted cannot make the API think a claim has
+        expired while the Worker still holds it.
+        """
+        stored_session.status = SessionStatus.processing
+        db.get.return_value = stored_session
+        held_by_a_worker(db, False)
+
+        await delete_session(stored_session.session_id, db, storage)
+
+        asked = str(db.execute.await_args.args[0]).lower()
+        assert "jobs.status" in asked
+        assert "now()" in asked
 
     async def test_raises_for_a_missing_session(
         self, db: AsyncMock, storage: InMemoryStorage

@@ -19,13 +19,34 @@ from pathlib import Path
 from typing import BinaryIO
 
 
+#: Anything that would make a part mean more than one level, or a level other
+#: than the one below. A colon is in here because on NTFS ``name:stream`` names
+#: an alternate data stream of ``name``, which writes the content somewhere a
+#: directory listing does not show and a delete does not reach.
+_UNSAFE_IN_SEGMENT = frozenset({"/", "\\", ":"})
+
+
+def _segment(part: str) -> str:
+    """Check that ``part`` names exactly one level below where it is joined.
+
+    ``joinpath`` would otherwise let a part climb out of the session's
+    directory, or replace the whole path if it were absolute. A part that
+    cannot be stored is a mistake in the service that built it, not something
+    a caller can fix, so this raises rather than repairing the name.
+    """
+    if not part or part in {".", ".."} or _UNSAFE_IN_SEGMENT & set(part):
+        raise ValueError(f"Not a single storage path segment: {part!r}")
+    return part
+
+
 class FileStorage(ABC):
     @abstractmethod
     def location(self, session_id: uuid.UUID, *parts: str) -> str:
         """Where something belonging to this session is kept.
 
-        ``parts`` are path segments supplied by the service, never by a
-        caller, and the result is what gets recorded in the database.
+        Each part names one level and nothing above it, so the result always
+        lands inside the session's own area. An implementation must reject a
+        part that does not, rather than trust the caller to have checked.
         """
 
     @abstractmethod
@@ -71,7 +92,7 @@ class LocalFileStorage(FileStorage):
         self._root = Path(root)
 
     def location(self, session_id: uuid.UUID, *parts: str) -> str:
-        return str(self._root.joinpath(str(session_id), *parts))
+        return str(self._root.joinpath(str(session_id), *(_segment(part) for part in parts)))
 
     @contextmanager
     def writer(self, location: str) -> Iterator[BinaryIO]:

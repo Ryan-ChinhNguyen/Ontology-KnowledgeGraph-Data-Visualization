@@ -205,26 +205,37 @@ async def process_job(message: JobMessage, *, attempt: int, is_final_attempt: bo
             # between leaves files that the next run overwrites rather than
             # rows pointing at files that were never written.
             stored = write_tables(storage, claim.session_id, normalized)
-        except Exception as error:
-            final = is_final_attempt or isinstance(error, PermanentJobError)
+            # Recording the success is inside the try because it can fail too:
+            # a constraint can reject what was parsed. Left outside, such a
+            # failure would escape with the job still marked ``processing``,
+            # which no later delivery can settle and no caller can delete.
             recorded = await settle_job(
+                db,
+                claim,
+                job_values={
+                    "status": JobStatus.done,
+                    "error_message": None,
+                    "completed_at": func.now(),
+                },
+                session_status=SessionStatus.ready,
+                dataset=(stored, normalized),
+            )
+        except Exception as error:
+            # The failed statement may have left the transaction unusable, so
+            # it is ended before anything else is written through this session.
+            await db.rollback()
+            final = is_final_attempt or isinstance(error, PermanentJobError)
+            settled = await settle_job(
                 db,
                 claim,
                 job_values=_failure_values(error, final=final),
                 session_status=SessionStatus.failed if final else None,
             )
-            if not recorded:
+            if not settled:
                 log.warning("Job taken over before its failure was recorded: job_id=%s", claim.job_id)
                 return JobResult(Outcome.SUPERSEDED)
             raise
 
-        recorded = await settle_job(
-            db,
-            claim,
-            job_values={"status": JobStatus.done, "error_message": None, "completed_at": func.now()},
-            session_status=SessionStatus.ready,
-            dataset=(stored, normalized),
-        )
         if not recorded:
             log.warning("Job taken over before its result was recorded: job_id=%s", claim.job_id)
             return JobResult(Outcome.SUPERSEDED)

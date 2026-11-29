@@ -24,6 +24,16 @@ class BaseAppSettings(BaseSettings):
     upload_dir: str = "/app/uploads"
     max_retry_attempts: int = 3
 
+    #: How long a worker's claim on a job lasts before another worker may take
+    #: the job over. It is what recovers a job whose worker died mid-parse, so
+    #: it must comfortably exceed the longest parse: a lease that runs out
+    #: while the job is still being worked on lets it be started twice. It
+    #: also has to stay below RabbitMQ's consumer acknowledgement timeout.
+    #:
+    #: Both services need it: the Worker to decide when a job may be taken
+    #: over, the API to decide when a job can no longer be running at all.
+    job_lease_seconds: int = 600
+
     @property
     def database_url(self) -> str:
         """Connection string with credentials escaped.

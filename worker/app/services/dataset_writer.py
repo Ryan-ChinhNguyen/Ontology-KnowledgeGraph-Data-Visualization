@@ -20,12 +20,19 @@ from ontology_shared.storage import FileStorage
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.errors import FileContentError
 from app.parsers.base import NormalizedData, Table
 
 log = logging.getLogger(__name__)
 
 PARSED_FOLDER = "parsed"
 PARQUET_COMPRESSION = "snappy"
+
+#: What ``dataset_tables.name`` and ``dataset_columns.name`` hold. Checked here
+#: rather than left to the database, because the insert happens in the same
+#: transaction that completes the job: a name too long to store would abort
+#: that transaction after the rows were already written.
+NAME_LIMIT = 255
 
 
 @dataclass(frozen=True)
@@ -43,14 +50,68 @@ def write_tables(
 ) -> list[StoredTable]:
     """Write every parsed table to storage.
 
-    Paths are derived from the session and table name, so a job that runs
-    again overwrites its previous output instead of leaving a second copy.
+    Names are checked before anything is written, so a parse the database
+    cannot accept fails here — with a message naming the table — instead of
+    part-way through recording a job that has already done its work.
+
+    Paths are derived from the session and the table's position, so a job that
+    runs again over the same files overwrites its previous output instead of
+    leaving a second copy.
     """
-    return [_write_table(storage, session_id, table) for table in data.tables]
+    reject_unusable_names(data)
+    return [
+        _write_table(storage, session_id, position, table)
+        for position, table in enumerate(data.tables)
+    ]
 
 
-def _write_table(storage: FileStorage, session_id: uuid.UUID, table: Table) -> StoredTable:
-    location = storage.location(session_id, PARSED_FOLDER, f"{table.name}.parquet")
+def reject_unusable_names(data: NormalizedData) -> None:
+    """Refuse a parse whose table or column names cannot be recorded.
+
+    Two tables of one name is the case that matters: two uploaded files can
+    each contribute a table called ``users``, and nothing before this point
+    stops them. The names are what identify a table within a session, so there
+    is no way to keep both — and re-reading the same files would produce the
+    same clash, which makes this permanent rather than worth retrying.
+    """
+    seen: set[str] = set()
+    for table in data.tables:
+        _check_name(table.name, "table")
+        if table.name in seen:
+            raise FileContentError(
+                f"Two tables are named '{table.name}'; a name identifies a table "
+                "within one upload, so it can only belong to one of them"
+            )
+        seen.add(table.name)
+
+        columns: set[str] = set()
+        for column in table.columns:
+            _check_name(column.name, f"column of table '{table.name}'")
+            if column.name in columns:
+                raise FileContentError(
+                    f"Table '{table.name}' has two columns named '{column.name}'"
+                )
+            columns.add(column.name)
+
+
+def _check_name(name: str, what: str) -> None:
+    if not name or not name.strip():
+        raise FileContentError(f"A {what} has no name")
+    if len(name) > NAME_LIMIT:
+        raise FileContentError(
+            f"The name of a {what} is {len(name)} characters, "
+            f"more than the {NAME_LIMIT} that can be recorded: '{name[:60]}...'"
+        )
+
+
+def _write_table(
+    storage: FileStorage, session_id: uuid.UUID, position: int, table: Table
+) -> StoredTable:
+    # Named by position, not by the table's name: that name comes from the
+    # uploaded file -- a JSON key or a SQL identifier -- and joining it into a
+    # path let it decide where the write landed. The real name is kept in the
+    # database, which is the only place that has to show it.
+    location = storage.location(session_id, PARSED_FOLDER, f"{position:04d}.parquet")
 
     with storage.writer(location) as stream:
         pq.write_table(pa.Table.from_pandas(table.frame), stream, compression=PARQUET_COMPRESSION)

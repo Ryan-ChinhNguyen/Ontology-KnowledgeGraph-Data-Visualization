@@ -10,11 +10,6 @@ interface Props {
   onDelete: (sessionId: string) => void
 }
 
-/** Deleting is refused while a session is still being worked on. */
-function isFinished(status: string): boolean {
-  return status === 'ready' || status === 'failed'
-}
-
 export function SessionList({ sessions, selected, loading, onSelect, onDelete }: Props) {
   // Deleting cannot be undone, so the button asks once before it acts. Only one
   // row can be asking at a time, which is why this is an id rather than a flag.
@@ -68,34 +63,38 @@ export function SessionList({ sessions, selected, loading, onSelect, onDelete }:
                 </span>
               </button>
 
-              {isFinished(session.status) &&
-                (confirming === session.session_id ? (
-                  <span className="confirm">
-                    <span>Delete?</span>
-                    <button
-                      type="button"
-                      className="danger"
-                      onClick={() => {
-                        setConfirming(null)
-                        onDelete(session.session_id)
-                      }}
-                    >
-                      Yes
-                    </button>
-                    <button type="button" onClick={() => setConfirming(null)}>
-                      No
-                    </button>
-                  </span>
-                ) : (
+              {/* Offered whatever the status, because a session that reads as
+                  busy is sometimes one nothing is working on any more, and
+                  deleting is the only way out of that. The API decides: it
+                  refuses only while a worker actually holds the job, and says
+                  so. */}
+              {confirming === session.session_id ? (
+                <span className="confirm">
+                  <span>Delete?</span>
                   <button
                     type="button"
-                    className="icon session-remove"
-                    aria-label={`Delete ${session.filenames.join(', ')}`}
-                    onClick={() => setConfirming(session.session_id)}
+                    className="danger"
+                    onClick={() => {
+                      setConfirming(null)
+                      onDelete(session.session_id)
+                    }}
                   >
-                    ×
+                    Yes
                   </button>
-                ))}
+                  <button type="button" onClick={() => setConfirming(null)}>
+                    No
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="icon session-remove"
+                  aria-label={`Delete ${session.filenames.join(', ')}`}
+                  onClick={() => setConfirming(session.session_id)}
+                >
+                  ×
+                </button>
+              )}
             </li>
           ))}
         </ul>
