@@ -11,8 +11,36 @@ Parquet — so the dictionaries would be built only to be thrown away.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pandas as pd
+
+from app.errors import FileContentError
+
+
+def read_source_text(path: str, encoding: str = "utf-8") -> str:
+    """The file's text, or a permanent failure if it is not in that encoding.
+
+    Decoding is where a file saved in another encoding fails, and retrying
+    does not change a file's bytes -- so it is reported as permanent instead
+    of going round the retry path three times before being parked.
+    """
+    try:
+        return Path(path).read_text(encoding=encoding)
+    except UnicodeDecodeError as error:
+        raise wrong_encoding(path, encoding) from error
+
+
+def wrong_encoding(path: str, encoding: str) -> FileContentError:
+    """The failure to raise where the decoding is not done here.
+
+    pandas reads the file itself, so the error surfaces there rather than from
+    ``read_source_text`` -- but it says the same thing and has to be reported
+    the same way.
+    """
+    return FileContentError(
+        f"'{Path(path).name}' is not {encoding} text; save it as {encoding} and upload it again"
+    )
 
 
 @dataclass(frozen=True)
