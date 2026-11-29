@@ -12,6 +12,10 @@ import type {
 
 const PREVIEW_ROWS = 5
 const DRILL_ROWS = 60
+
+//: What the worker writes on a link it worked out from the values rather than
+//: read from the file.
+const INFERRED = 'INFERRED'
 const ZOOM_STEP = 1.35
 
 //: Fitting a sparse graph into the canvas can leave the labels too small to
@@ -130,6 +134,15 @@ function stylesheet(): cytoscape.StylesheetJson {
       },
     },
     {
+      // Dashed, because it was proposed rather than declared. The arrow and
+      // the phrase are the same; what differs is who said so.
+      selector: 'edge.inferred',
+      style: {
+        'line-style': 'dashed',
+        'line-dash-pattern': [5, 4],
+      },
+    },
+    {
       selector: 'edge',
       style: {
         width: 1.5,
@@ -206,6 +219,9 @@ function schemaElements(graph: SessionGraph): cytoscape.ElementDefinition[] {
         target: edge.to_table_id,
         label: edgeLabel(edge),
       },
+      // A link a dump declared and a link read off the values are different
+      // claims, and the picture should not present them as the same one.
+      classes: edge.type === INFERRED ? 'inferred' : undefined,
     })),
   ]
 }
@@ -236,6 +252,8 @@ export function GraphView({ session, onViewRows }: Props) {
 
   const sessionId = session?.session_id ?? null
   const status = session?.status
+
+  const inferredCount = graph?.edges.filter((edge) => edge.type === INFERRED).length ?? 0
 
   // Both belong to something that can go away: the row graph to the table
   // being drilled into, the preview to the node selected in the schema view.
@@ -485,8 +503,17 @@ export function GraphView({ session, onViewRows }: Props) {
 
       {!drill && graph && graph.edges.length === 0 && (
         <p className="hint">
-          No relationships were declared by this upload. Only a SQL dump carries its own foreign
-          keys — links for the other formats are inferred from the data, which is not built yet.
+          Nothing links these tables. A SQL dump carries its own foreign keys; for the other
+          formats a link is proposed only where a column names a key and every one of its values
+          is found there.
+        </p>
+      )}
+
+      {!drill && inferredCount > 0 && (
+        <p className="hint">
+          {inferredCount === 1 ? 'One link was' : `${inferredCount} links were`} proposed from the
+          values rather than declared by the upload, and {inferredCount === 1 ? 'is' : 'are'} drawn
+          dashed.
         </p>
       )}
 
