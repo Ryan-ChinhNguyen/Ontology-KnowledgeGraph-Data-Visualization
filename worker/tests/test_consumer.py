@@ -381,3 +381,91 @@ class TestStartingBeforeTheBrokerIsUp:
 
         with pytest.raises(ProbableAuthenticationError):
             await JobConsumer()._connect()
+
+
+class TestStartingUp:
+    """`run` is the only thing `main` calls, and nothing tested it.
+
+    That is how it came to reference a connection it no longer bound: the
+    worker waited for the broker exactly as intended and then raised
+    `NameError` the moment one appeared. Every other test here reaches into a
+    consumer that was already wired by hand.
+    """
+
+    @pytest.fixture
+    def broker(self, monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+        """A connection that can be opened and used as a context manager."""
+        channel = AsyncMock()
+        channel.set_qos = AsyncMock()
+        connection = AsyncMock()
+        connection.channel = AsyncMock(return_value=channel)
+        connection.__aenter__ = AsyncMock(return_value=connection)
+        connection.__aexit__ = AsyncMock(return_value=False)
+
+        async def connect(_url: str, **_kwargs: object) -> AsyncMock:
+            return connection
+
+        queues = {
+            name: MagicMock(declare=AsyncMock(), consume=AsyncMock(return_value=CONSUMER_TAG))
+            for name in (DEAD_QUEUE, RETRY_QUEUE, JOB_QUEUE)
+        }
+
+        async def topology(_channel: object) -> dict:
+            return queues
+
+        monkeypatch.setattr(consumer_module.aio_pika, "connect_robust", connect)
+        monkeypatch.setattr(consumer_module, "declare_topology", topology)
+        connection.queues = queues
+        return connection
+
+    async def running(self, consumer: JobConsumer) -> asyncio.Task:
+        """`run` consumes until cancelled, so it is started and then stopped."""
+        task = asyncio.create_task(consumer.run())
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if consumer._consumer_tag is not None:
+                break
+        return task
+
+    async def stop(self, task: asyncio.Task) -> None:
+        """Cancel and wait, so the watchdog `run` started is not left pending
+        once the test's event loop closes."""
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(0)
+
+    async def test_it_opens_a_channel_and_consumes(self, broker: AsyncMock) -> None:
+        consumer = JobConsumer()
+        task = await self.running(consumer)
+
+        assert not task.done(), f"run() stopped early: {task.exception() if task.done() else ''}"
+        broker.channel.assert_awaited_once()
+        broker.queues[JOB_QUEUE].consume.assert_awaited_once()
+
+        await self.stop(task)
+
+    async def test_the_channel_is_the_one_it_connected_with(
+        self, broker: AsyncMock
+    ) -> None:
+        """The channel has to come from the connection just opened. Asking a
+        name that is not bound is what broke this, and nothing noticed because
+        the failure only happens once a broker answers."""
+        consumer = JobConsumer()
+        task = await self.running(consumer)
+
+        assert consumer._channel is broker.channel.return_value
+
+        await self.stop(task)
+
+    async def test_the_connection_is_closed_when_it_stops(
+        self, broker: AsyncMock
+    ) -> None:
+        consumer = JobConsumer()
+        task = await self.running(consumer)
+
+        await self.stop(task)
+
+        broker.__aexit__.assert_awaited()

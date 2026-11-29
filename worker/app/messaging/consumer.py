@@ -69,7 +69,8 @@ class JobConsumer:
         ``connect_robust`` reconnects on its own after a broker outage, so a
         RabbitMQ restart pauses the worker instead of stopping it.
         """
-        async with await self._connect():
+        connection = await self._connect()
+        async with connection:
             self._channel = await connection.channel(
                 publisher_confirms=True,
                 on_return_raises=True,
