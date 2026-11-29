@@ -105,6 +105,126 @@ class TestCsvParser:
         assert [table.name for table in tables] == ["customers", "orders"]
 
 
+class TestCsvValueTypes:
+    """A CSV says nothing about types, so reading it has to decide.
+
+    Letting pandas decide while reading was lossy in ways nothing afterwards
+    could detect. A column is now read as numbers only when every value in it
+    prints back the way the file wrote it.
+    """
+
+    def test_keeps_codes_whose_leading_zeros_carry_meaning(self, tmp_path: Path) -> None:
+        """``007`` as the number 7 no longer matches another table's ``007``,
+        which is the match a later stage exists to make."""
+        path = write(tmp_path, "codes.csv", "code,zip\n007,00123\n042,00456\n")
+
+        table = CsvParser().parse([path]).tables[0]
+
+        assert records(table) == [
+            {"code": "007", "zip": "00123"},
+            {"code": "042", "zip": "00456"},
+        ]
+
+    def test_keeps_words_pandas_counts_as_missing(self, tmp_path: Path) -> None:
+        """``NA``, ``NULL``, ``N/A`` and ``nan`` are pandas' default missing
+        tokens and are also ordinary words. A whole column of them was read as
+        empty."""
+        path = write(tmp_path, "words.csv", "note\nNA\nNULL\nN/A\nnan\n")
+
+        table = CsvParser().parse([path]).tables[0]
+
+        assert records(table) == [{"note": "NA"}, {"note": "NULL"}, {"note": "N/A"}, {"note": "nan"}]
+
+    def test_one_gap_does_not_turn_a_column_of_integers_into_floats(
+        self, tmp_path: Path
+    ) -> None:
+        path = write(tmp_path, "gaps.csv", "id,count\n1,10\n2,\n3,30\n")
+
+        table = CsvParser().parse([path]).tables[0]
+
+        assert str(table.frame["count"].dtype) == "Int64"
+        assert records(table) == [
+            {"id": 1, "count": 10},
+            {"id": 2, "count": None},
+            {"id": 3, "count": 30},
+        ]
+
+    def test_still_reads_an_ordinary_column_of_counts_as_numbers(self, tmp_path: Path) -> None:
+        path = write(tmp_path, "counts.csv", "id,total\n1,10\n2,20\n")
+
+        table = CsvParser().parse([path]).tables[0]
+
+        assert [column.inferred_type for column in table.columns] == ["Int64", "Int64"]
+
+    def test_a_space_after_the_delimiter_is_formatting_not_data(self, tmp_path: Path) -> None:
+        """Surrounding spaces may disappear where a leading zero may not: one
+        is how the file was laid out, the other is part of the value."""
+        path = write(tmp_path, "spaced.csv", "id,total\n1, 10\n2, 20\n")
+
+        table = CsvParser().parse([path]).tables[0]
+
+        assert records(table) == [{"id": 1, "total": 10}, {"id": 2, "total": 20}]
+
+    def test_a_decimal_with_a_trailing_zero_stays_as_written(self, tmp_path: Path) -> None:
+        """The cost of the rule, recorded on purpose. ``10.50`` prints back as
+        ``10.5``, so the column keeps its text and loses its number type."""
+        path = write(tmp_path, "prices.csv", "price,ratio\n10.50,0.5\n3.00,1.25\n")
+
+        table = CsvParser().parse([path]).tables[0]
+
+        assert records(table) == [
+            {"price": "10.50", "ratio": 0.5},
+            {"price": "3.00", "ratio": 1.25},
+        ]
+
+    @pytest.mark.parametrize(
+        "written,expected",
+        [
+            # Python reads these as numbers; none of them prints back the same.
+            ("1_0", "1_0"),
+            ("+5", "+5"),
+            ("1e3", "1e3"),
+            # A number too long for a nullable Int64 column.
+            ("123456789012345678901234567890", "123456789012345678901234567890"),
+            # Words, in a file with no way to write either quantity.
+            ("inf", "inf"),
+        ],
+    )
+    def test_keeps_a_value_python_would_read_as_a_different_number(
+        self, tmp_path: Path, written: str, expected: str
+    ) -> None:
+        path = write(tmp_path, "odd.csv", f"value\n{written}\n")
+
+        assert records(CsvParser().parse([path]).tables[0]) == [{"value": expected}]
+
+    def test_a_column_of_nothing_but_gaps_is_left_alone(self, tmp_path: Path) -> None:
+        path = write(tmp_path, "empty.csv", "id,spare\n1,\n2,\n")
+
+        table = CsvParser().parse([path]).tables[0]
+
+        assert records(table) == [{"id": 1, "spare": None}, {"id": 2, "spare": None}]
+
+    def test_a_field_of_only_spaces_is_a_gap(self, tmp_path: Path) -> None:
+        """A CSV cannot say "empty string" rather than "nothing here", and
+        keeping it as text would make every blank key join every other."""
+        path = write(tmp_path, "blankish.csv", "id,note\n1,   \n2,x\n")
+
+        table = CsvParser().parse([path]).tables[0]
+
+        assert records(table)[0]["note"] is None
+
+    def test_one_bad_value_keeps_the_whole_column_as_text(self, tmp_path: Path) -> None:
+        """A column is numbers or it is text. Half-converted would be worse
+        than either."""
+        path = write(tmp_path, "mixed.csv", "id\n1\n2\n007\n")
+
+        assert records(CsvParser().parse([path]).tables[0]) == [
+            {"id": "1"},
+            {"id": "2"},
+            {"id": "007"},
+        ]
+
+
 class TestJsonParser:
     def test_reads_an_array_root(self, tmp_path: Path) -> None:
         path = write(tmp_path, "people.json", json.dumps([{"id": 1, "name": "alice"}]))

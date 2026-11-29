@@ -40,6 +40,15 @@ class TestSafeFilename:
         with pytest.raises(InvalidFilenameError):
             safe_filename(given)
 
+    @pytest.mark.parametrize("given", ["a:b:c.csv", "data.csv:hidden", "report:2026.csv"])
+    def test_rejects_a_colon_that_survives_the_reduction(self, given: str) -> None:
+        """Only the leading drive-like prefix is stripped, so a later colon
+        gets through -- ``x:y.csv`` reduces to ``y.csv``, but ``a:b:c.csv``
+        does not. On NTFS ``name:stream`` writes to an alternate data stream of
+        ``name``: nothing lists it and deleting the session misses it."""
+        with pytest.raises(InvalidFilenameError):
+            safe_filename(given)
+
 
 class TestResolveFormat:
     @pytest.mark.parametrize(

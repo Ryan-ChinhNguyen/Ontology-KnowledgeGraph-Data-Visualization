@@ -189,6 +189,92 @@ class TestTableGraph:
             "customers#0",
         ]
 
+    async def test_rows_join_on_a_code_whose_leading_zeros_were_kept(
+        self,
+        client: AsyncClient,
+        db: AsyncMock,
+        storage: InMemoryStorage,
+        stored_session: MagicMock,
+    ) -> None:
+        """The reason the CSV reader stops guessing types.
+
+        A zero-padded code now arrives as text on both sides, so the two still
+        meet. Read as numbers, ``007`` became 7 in one file and might have
+        become ``7`` or stayed ``007`` in the other, and the edge was a matter
+        of luck.
+        """
+        session_id = stored_session.session_id
+        orders = table_mock(session_id, "orders", row_count=2)
+        customers = table_mock(session_id, "customers", row_count=2)
+
+        write_parquet(
+            storage,
+            orders.parquet_path,
+            pd.DataFrame({"order_id": [10, 11], "customer_id": ["007", "042"]}),
+        )
+        write_parquet(
+            storage,
+            customers.parquet_path,
+            pd.DataFrame({"customer_id": ["007", "042"], "name": ["Alice", "Bob"]}),
+        )
+
+        db.get.return_value = orders
+        db.execute.side_effect = results(
+            [link_mock(session_id, "orders", "customers")],
+            [customers],
+        )
+
+        response = await client.get(f"/api/tables/{orders.table_id}/graph")
+
+        assert response.status_code == 200
+        assert [edge["target"] for edge in response.json()["edges"]] == [
+            "customers#0",
+            "customers#1",
+        ]
+
+    async def test_rows_join_on_an_integer_column_that_holds_a_gap(
+        self,
+        client: AsyncClient,
+        db: AsyncMock,
+        storage: InMemoryStorage,
+        stored_session: MagicMock,
+    ) -> None:
+        """A gap no longer turns the column into floats, so the key arrives as
+        an integer. The row whose key is missing joins nothing."""
+        session_id = stored_session.session_id
+        orders = table_mock(session_id, "orders", row_count=2)
+        customers = table_mock(session_id, "customers", row_count=1)
+
+        write_parquet(
+            storage,
+            orders.parquet_path,
+            pd.DataFrame(
+                {
+                    "order_id": pd.array([10, 11], dtype="Int64"),
+                    "customer_id": pd.array([1, None], dtype="Int64"),
+                }
+            ),
+        )
+        write_parquet(
+            storage,
+            customers.parquet_path,
+            pd.DataFrame({"customer_id": pd.array([1], dtype="Int64"), "name": ["Alice"]}),
+        )
+
+        db.get.return_value = orders
+        db.execute.side_effect = results(
+            [link_mock(session_id, "orders", "customers")],
+            [customers],
+        )
+
+        response = await client.get(f"/api/tables/{orders.table_id}/graph")
+
+        assert response.status_code == 200
+        edges = response.json()["edges"]
+        assert [(edge["source"], edge["target"]) for edge in edges] == [
+            ("orders#0", "customers#0")
+        ]
+
     async def test_a_row_nothing_links_to_is_left_out(
         self,
         client: AsyncClient,

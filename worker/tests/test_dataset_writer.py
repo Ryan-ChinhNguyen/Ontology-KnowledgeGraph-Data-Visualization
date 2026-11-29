@@ -1,20 +1,33 @@
 """What a parse leaves behind: rows in Parquet, a description in the database."""
 
 import uuid
+from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 from ontology_shared.messaging import JobMessage
-from ontology_shared.models import DatasetColumn, DatasetRelationship, DatasetTable
+from ontology_shared.models import (
+    DatasetColumn,
+    DatasetRelationship,
+    DatasetTable,
+    FileFormat,
+    JobStatus,
+    SessionStatus,
+)
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.database import session_factory
 from app.core.storage import storage
+from app.errors import FileContentError
+from app.parsers.csv_parser import CsvParser
 from app.parsers.base import Column, NormalizedData, Relationship, Table
-from app.services import job_processor
+from app.services import dataset_writer, job_processor
 from app.services.job_processor import Outcome, process_job
+from tests.conftest import job_row, session_status
 
 
 def parsed_people() -> NormalizedData:
@@ -67,7 +80,9 @@ class TestRecordingWhatWasParsed:
         tables = await tables_of(stored_job.session_id)
         assert [table.name for table in tables] == ["people"]
         assert tables[0].row_count == 2
-        assert tables[0].parquet_path.endswith("people.parquet")
+        # The file is named by position; the table's own name is what the
+        # database row carries.
+        assert tables[0].parquet_path.endswith("0000.parquet")
 
     async def test_records_columns_in_file_order(
         self, stored_job: JobMessage, parser: MagicMock
@@ -94,6 +109,36 @@ class TestRecordingWhatWasParsed:
             {"id": 1, "name": "alice"},
             {"id": 2, "name": "bob"},
         ]
+
+    async def test_a_column_of_integers_with_a_gap_survives_parquet(
+        self, stored_job: JobMessage, parser: MagicMock
+    ) -> None:
+        """What the CSV reader now produces has to come back out intact.
+
+        A gap in a column of integers is carried as a nullable column rather
+        than as floats, so the trip through Parquet is where that would be
+        undone -- and it is read back the way the API reads it, as Arrow
+        rather than as pandas.
+        """
+        counts = pd.array([1, None, 3], dtype="Int64")
+        parser.parse.return_value = NormalizedData(
+            tables=[
+                Table(
+                    name="people",
+                    columns=[Column("count", "Int64")],
+                    frame=pd.DataFrame({"count": counts}),
+                )
+            ]
+        )
+
+        await process_job(stored_job, attempt=1, is_final_attempt=False)
+
+        table = (await tables_of(stored_job.session_id))[0]
+        with storage.reader(table.parquet_path) as stream:
+            written = pq.read_table(stream)
+
+        assert str(written.schema.field("count").type) == "int64"
+        assert written.to_pylist() == [{"count": 1}, {"count": None}, {"count": 3}]
 
     async def test_parquet_is_smaller_than_the_rows_it_holds(
         self, stored_job: JobMessage, parser: MagicMock
@@ -194,3 +239,212 @@ class TestRecordingWhatWasParsed:
             await process_job(stored_job, attempt=1, is_final_attempt=False)
 
         assert await tables_of(stored_job.session_id) == []
+
+
+def _work_from(file_format: FileFormat, paths: list[str]):
+    """Stands in for the lookup that reads the session's files from the database,
+    so a test can point the parse at a file it wrote itself."""
+
+    async def load(_db, _session_id) -> tuple[FileFormat, list[str]]:
+        return file_format, paths
+
+    return load
+
+
+def two_tables_named(name: str, other: str) -> NormalizedData:
+    frame = pd.DataFrame({"id": [1]})
+    return NormalizedData(
+        tables=[
+            Table(name=name, columns=[Column("id", "int64")], frame=frame),
+            Table(name=other, columns=[Column("id", "int64")], frame=frame),
+        ]
+    )
+
+
+class TestNamesTheDatabaseCannotTake:
+    """A table name comes from the uploaded file, so it can be anything.
+
+    What matters is that a name the database would reject ends the job as
+    failed, with a message. Recorded outside the try, such a rejection left the
+    job in ``processing`` for good: no later delivery could settle it, and the
+    session could not be deleted or uploaded again.
+    """
+
+    async def test_two_tables_of_one_name_fail_the_job_permanently(
+        self, stored_job: JobMessage, parser: MagicMock
+    ) -> None:
+        parser.parse.return_value = two_tables_named("people", "people")
+
+        with pytest.raises(FileContentError, match="people"):
+            await process_job(stored_job, attempt=1, is_final_attempt=False)
+
+        job = await job_row(stored_job.job_id)
+        assert job.status is JobStatus.failed
+        assert "people" in job.error_message
+        assert await session_status(stored_job.session_id) is SessionStatus.failed
+        assert await tables_of(stored_job.session_id) == []
+
+    async def test_a_name_longer_than_the_column_fails_the_job(
+        self, stored_job: JobMessage, parser: MagicMock
+    ) -> None:
+        parser.parse.return_value = two_tables_named("a" * 300, "other")
+
+        with pytest.raises(FileContentError, match="300 characters"):
+            await process_job(stored_job, attempt=1, is_final_attempt=False)
+
+        assert (await job_row(stored_job.job_id)).status is JobStatus.failed
+
+    async def test_two_columns_of_one_name_fail_the_job(
+        self, stored_job: JobMessage, parser: MagicMock
+    ) -> None:
+        parser.parse.return_value = NormalizedData(
+            tables=[
+                Table(
+                    name="people",
+                    columns=[Column("id", "int64"), Column("id", "int64")],
+                    frame=pd.DataFrame({"id": [1]}),
+                )
+            ]
+        )
+
+        with pytest.raises(FileContentError, match="two columns named 'id'"):
+            await process_job(stored_job, attempt=1, is_final_attempt=False)
+
+        assert (await job_row(stored_job.job_id)).status is JobStatus.failed
+
+    async def test_the_real_constraint_still_ends_the_job(
+        self, stored_job: JobMessage, parser: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With the check above removed, PostgreSQL itself rejects the insert.
+
+        This is the original defect, reached the original way: the database
+        refuses two tables of one name in a session, and that refusal arrives
+        while the job's success is being recorded. It must still end the job,
+        because a job left ``processing`` is one nothing can settle later.
+        """
+        monkeypatch.setattr(dataset_writer, "reject_unusable_names", lambda _data: None)
+        parser.parse.return_value = two_tables_named("people", "people")
+
+        with pytest.raises(IntegrityError, match="uq_dataset_tables_session_name"):
+            await process_job(stored_job, attempt=1, is_final_attempt=True)
+
+        job = await job_row(stored_job.job_id)
+        assert job.status is JobStatus.failed
+        assert job.error_message
+        assert await session_status(stored_job.session_id) is SessionStatus.failed
+        assert await tables_of(stored_job.session_id) == []
+
+    async def test_a_settling_failure_never_leaves_the_job_processing(
+        self, stored_job: JobMessage, parser: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Whatever rejects the recording, the job must not stay claimed.
+
+        Stands in for any constraint the parsed description could break, not
+        just the ones checked before writing.
+        """
+
+        async def refuse(*_args: Any, **_kwargs: Any) -> None:
+            raise IntegrityError("INSERT", {}, Exception("duplicate key value"))
+
+        monkeypatch.setattr(job_processor, "record_tables", refuse)
+
+        with pytest.raises(IntegrityError):
+            await process_job(stored_job, attempt=1, is_final_attempt=True)
+
+        job = await job_row(stored_job.job_id)
+        assert job.status is JobStatus.failed
+        assert job.error_message
+        assert await session_status(stored_job.session_id) is SessionStatus.failed
+
+
+class TestACsvAllTheWayThrough:
+    """The real path, end to end: a CSV read, written, and read back.
+
+    The tests above build frames by hand, so none of them shows what the CSV
+    reader actually produces surviving the trip. The read back here is the
+    API's: Arrow batches turned into dictionaries, not pandas.
+    """
+
+    async def test_what_the_csv_reader_produces_comes_back_unchanged(
+        self, stored_job: JobMessage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        source = tmp_path / "people.csv"
+        source.write_text(
+            "code,count,spare,name\n007,1,,Alice\n042,,,Bob\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(job_processor, "parser_for", lambda _format: CsvParser())
+        monkeypatch.setattr(
+            job_processor, "_load_work", _work_from(FileFormat.csv, [str(source)])
+        )
+
+        await process_job(stored_job, attempt=1, is_final_attempt=False)
+
+        table = (await tables_of(stored_job.session_id))[0]
+        with storage.reader(table.parquet_path) as stream:
+            batches = pq.ParquetFile(stream).iter_batches(batch_size=16)
+            rows = [row for batch in batches for row in batch.to_pylist()]
+
+        assert rows == [
+            {"code": "007", "count": 1, "spare": None, "name": "Alice"},
+            {"code": "042", "count": None, "spare": None, "name": "Bob"},
+        ]
+
+    async def test_the_column_types_it_records_are_the_ones_it_chose(
+        self, stored_job: JobMessage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        source = tmp_path / "people.csv"
+        source.write_text("code,count,spare\n007,1,\n042,2,\n", encoding="utf-8")
+        monkeypatch.setattr(job_processor, "parser_for", lambda _format: CsvParser())
+        monkeypatch.setattr(
+            job_processor, "_load_work", _work_from(FileFormat.csv, [str(source)])
+        )
+
+        await process_job(stored_job, attempt=1, is_final_attempt=False)
+
+        table = (await tables_of(stored_job.session_id))[0]
+        recorded = [(column.name, column.inferred_type) for column in await columns_of(table.table_id)]
+        # Text columns record `string` rather than pandas' old `object`, which
+        # is what holding the values as Arrow-backed strings names them.
+        assert recorded == [("code", "string"), ("count", "Int64"), ("spare", "string")]
+
+
+class TestWhereTheRowsLand:
+    async def test_a_table_named_like_a_path_stays_inside_the_session(
+        self, stored_job: JobMessage, parser: MagicMock, tmp_path: Path
+    ) -> None:
+        """A JSON key naming an absolute path once decided where the file went.
+
+        ``C:/Windows/Temp/pwned`` produced a real file outside the upload
+        directory. Naming files by position is what stops that; the check in
+        storage is the backstop if anything joins a name into a path again.
+        """
+        outside = tmp_path / "pwned"
+        parser.parse.return_value = NormalizedData(
+            tables=[
+                Table(
+                    name=f"{outside.as_posix()}",
+                    columns=[Column("id", "int64")],
+                    frame=pd.DataFrame({"id": [1]}),
+                ),
+                Table(
+                    name="../../escaped",
+                    columns=[Column("id", "int64")],
+                    frame=pd.DataFrame({"id": [1]}),
+                ),
+            ]
+        )
+
+        await process_job(stored_job, attempt=1, is_final_attempt=False)
+
+        session_root = Path(storage.location(stored_job.session_id))
+        for table in await tables_of(stored_job.session_id):
+            assert Path(table.parquet_path).resolve().is_relative_to(session_root.resolve())
+        assert not outside.with_suffix(".parquet").exists()
+        assert list(tmp_path.iterdir()) == []
+
+    async def test_storage_refuses_a_part_that_is_not_one_level(self) -> None:
+        back = chr(92)
+        for part in ["../x", "a/b", f"a{back}b", "C:/x", "name:stream", "", ".", ".."]:
+            with pytest.raises(ValueError, match="segment"):
+                storage.location(uuid.uuid4(), "parsed", part)

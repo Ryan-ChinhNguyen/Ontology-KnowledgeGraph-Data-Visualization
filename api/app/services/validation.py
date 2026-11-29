@@ -35,12 +35,18 @@ def safe_filename(filename: str | None) -> str:
     ``../../etc/passwd`` must not be able to steer a write outside the upload
     directory. Both separators are stripped because a Windows client can send
     a backslash path to a POSIX server.
+
+    A colon surviving that reduction is rejected rather than stripped. Only the
+    leading drive-like prefix is removed, so ``a:b:c.csv`` still arrives with
+    one, and on NTFS ``b:c.csv`` names an alternate data stream of ``b`` — the
+    bytes would land where nothing lists them and deleting the session would
+    not reach them.
     """
     if not filename:
         raise InvalidFilenameError("")
 
     name = PureWindowsPath(PurePosixPath(filename).name).name
-    if not name or name in {".", ".."} or name.startswith("."):
+    if not name or name in {".", ".."} or name.startswith(".") or ":" in name:
         raise InvalidFilenameError(filename)
     return name
 

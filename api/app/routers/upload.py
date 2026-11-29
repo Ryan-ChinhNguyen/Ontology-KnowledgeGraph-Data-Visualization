@@ -133,7 +133,7 @@ async def get_session_status(
         },
         status.HTTP_409_CONFLICT: {
             "model": ErrorResponse,
-            "description": "The session is still queued or being processed.",
+            "description": "A worker is currently parsing this session's files.",
         },
     },
 )
@@ -144,7 +144,10 @@ async def delete_session_by_id(
 ) -> None:
     """Remove a session, its records, and its stored files.
 
-    Only a session that has finished — `ready` or `failed` — may be deleted.
+    Refused only while a worker is actually parsing the files. A session whose
+    status still reads `queued` or `processing` with nothing working on it —
+    left by a worker that died, or by a job whose message never reached the
+    queue — can be deleted, because otherwise nothing could ever clear it.
 
     Because uploads are rejected when their content hash is already on record,
     this is also how the same file becomes uploadable again after a failure.
