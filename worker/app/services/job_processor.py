@@ -19,6 +19,7 @@ matched on the claim's start time — so a worker that has been superseded
 cannot overwrite the result of the one that took over.
 """
 
+import asyncio
 import enum
 import logging
 import uuid
@@ -178,6 +179,34 @@ async def _load_work(db: AsyncSession, session_id: uuid.UUID) -> tuple[FileForma
     return work
 
 
+def _parse_and_store(
+    file_format: FileFormat, paths: list[str], session_id: uuid.UUID
+) -> tuple[NormalizedData, list[StoredTable]]:
+    """Read the files and write what they produced, off the event loop.
+
+    Both steps are CPU- and disk-bound and neither touches the database, so
+    they go over together: handing them to the thread separately would cost a
+    second hop and buy nothing.
+
+    Leaving the loop is the point. Measured on a 20MB dump, parsing it in
+    place stopped the loop for 83 seconds -- a task due every 100ms waited the
+    whole 83 -- which left no margin under the 120 seconds RabbitMQ waits for
+    a heartbeat before closing the connection, and meant the subscription
+    watchdog did not run once. In a thread, the longest that task waited was 3
+    seconds.
+
+    The parse is no faster for it. sqlglot is pure Python and holds the GIL,
+    so a thread does not buy parallelism; it buys the interpreter handing
+    control back often enough for a heartbeat to get out.
+    """
+    normalized = parser_for(file_format).parse(paths)
+    # Written before the database is told about them, so a crash in between
+    # leaves files that the next run overwrites rather than rows pointing at
+    # files that were never written.
+    stored = write_tables(storage, session_id, normalized)
+    return normalized, stored
+
+
 def _failure_values(error: Exception, *, final: bool) -> dict:
     if final:
         return {"status": JobStatus.failed, "error_message": str(error), "completed_at": func.now()}
@@ -200,11 +229,9 @@ async def process_job(message: JobMessage, *, attempt: int, is_final_attempt: bo
 
         try:
             file_format, paths = await _load_work(db, claim.session_id)
-            normalized = parser_for(file_format).parse(paths)
-            # Written before the database is told about them, so a crash in
-            # between leaves files that the next run overwrites rather than
-            # rows pointing at files that were never written.
-            stored = write_tables(storage, claim.session_id, normalized)
+            normalized, stored = await asyncio.to_thread(
+                _parse_and_store, file_format, paths, claim.session_id
+            )
             # Recording the success is inside the try because it can fail too:
             # a constraint can reject what was parsed. Left outside, such a
             # failure would escape with the job still marked ``processing``,

@@ -1,6 +1,7 @@
 """Claiming, leasing, and recording job outcomes against a real PostgreSQL."""
 
 import asyncio
+import threading
 from datetime import timedelta
 from unittest.mock import MagicMock
 
@@ -194,3 +195,57 @@ class TestFailure:
 
         assert result.outcome is Outcome.PROCESSED
         assert (await job_row(stored_job.job_id)).attempt_count == 2
+
+
+class TestKeepingTheEventLoopFree:
+    """Parsing ran on the event loop, which stopped everything else in the
+    worker for as long as it took.
+
+    Measured on a 20MB dump: a task due every 100ms waited 83 seconds. RabbitMQ
+    gives up on a connection after 120 seconds without a heartbeat, and the
+    subscription watchdog is due every 10. Both were at the mercy of file size.
+    """
+
+    async def test_the_parse_does_not_run_on_the_event_loop_thread(
+        self, stored_job: JobMessage, parser: MagicMock
+    ) -> None:
+        threads: list[str] = []
+        parser.parse.side_effect = lambda _paths: (
+            threads.append(threading.current_thread().name),
+            NormalizedData(tables=[Table(name="people")]),
+        )[1]
+
+        await process_job(stored_job, attempt=1, is_final_attempt=False)
+
+        assert threads and threading.main_thread().name not in threads
+
+    async def test_the_loop_runs_while_a_parse_is_in_progress(
+        self, stored_job: JobMessage, parser: MagicMock
+    ) -> None:
+        """The thread is only worth having if the loop actually gets served.
+
+        The parse waits for a task on the loop to release it. Were the parse
+        still on the loop, that task could not run until the parse returned,
+        and the two would be recorded the other way round. The wait is bounded
+        so a regression fails rather than hangs.
+        """
+        order: list[str] = []
+        release = threading.Event()
+
+        def parse(_paths: list[str]) -> NormalizedData:
+            release.wait(timeout=5)
+            order.append("parse returned")
+            return NormalizedData(tables=[Table(name="people")])
+
+        parser.parse.side_effect = parse
+
+        async def while_parsing() -> None:
+            await asyncio.sleep(0.05)
+            order.append("loop ran")
+            release.set()
+
+        helper = asyncio.create_task(while_parsing())
+        await process_job(stored_job, attempt=1, is_final_attempt=False)
+        await helper
+
+        assert order == ["loop ran", "parse returned"]
