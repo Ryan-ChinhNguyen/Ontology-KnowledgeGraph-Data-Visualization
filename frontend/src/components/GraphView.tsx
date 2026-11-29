@@ -225,9 +225,9 @@ export function GraphView({ session, onViewRows }: Props) {
   const [graph, setGraph] = useState<SessionGraph | null>(null)
   const [tables, setTables] = useState<DatasetTable[]>([])
   const [drill, setDrill] = useState<Drill | null>(null)
-  const [rowGraph, setRowGraph] = useState<TableGraph | null>(null)
+  const [loadedRowGraph, setLoadedRowGraph] = useState<TableGraph | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [preview, setPreview] = useState<RowPage | null>(null)
+  const [loadedPreview, setLoadedPreview] = useState<RowPage | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const container = useRef<HTMLDivElement>(null)
@@ -237,17 +237,15 @@ export function GraphView({ session, onViewRows }: Props) {
   const sessionId = session?.session_id ?? null
   const status = session?.status
 
+  // Both belong to something that can go away: the row graph to the table
+  // being drilled into, the preview to the node selected in the schema view.
+  // Worked out here rather than cleared in an effect, which took an extra
+  // render and left the old table's rows on screen while it did.
+  const rowGraph = drill ? loadedRowGraph : null
+  const preview = !drill && selectedId ? loadedPreview : null
+
   useEffect(() => {
-    setDrill(null)
-    setRowGraph(null)
-    setSelectedId(null)
-    setPreview(null)
-    setError(null)
-    if (!sessionId) {
-      setGraph(null)
-      setTables([])
-      return
-    }
+    if (!sessionId) return
 
     // The graph gives the shape; the table list gives each node its columns,
     // which the detail panel needs and the graph endpoint has no reason to
@@ -267,16 +265,18 @@ export function GraphView({ session, onViewRows }: Props) {
   }, [sessionId, status])
 
   useEffect(() => {
-    if (!drill) {
-      setRowGraph(null)
-      return
-    }
+    if (!drill) return
 
     let active = true
+    // A node id in the schema view is a table and in the row view a row, so
+    // a selection made before drilling in cannot mean anything after it.
+    // Keeping one id per view instead would make every lookup below pick
+    // which of the two it meant.
+    // oxlint-disable-next-line react/set-state-in-effect
     setSelectedId(null)
     api
       .getTableGraph(drill.tableId, DRILL_ROWS)
-      .then((result) => active && setRowGraph(result))
+      .then((result) => active && setLoadedRowGraph(result))
       .catch((cause) => active && setError(message(cause)))
 
     return () => {
@@ -350,15 +350,12 @@ export function GraphView({ session, onViewRows }: Props) {
   }, [selectedId])
 
   useEffect(() => {
-    if (drill || !selectedId) {
-      setPreview(null)
-      return
-    }
+    if (drill || !selectedId) return
 
     let active = true
     api
       .getRows(selectedId, 0, PREVIEW_ROWS)
-      .then((page) => active && setPreview(page))
+      .then((page) => active && setLoadedPreview(page))
       .catch((cause) => active && setError(message(cause)))
 
     return () => {

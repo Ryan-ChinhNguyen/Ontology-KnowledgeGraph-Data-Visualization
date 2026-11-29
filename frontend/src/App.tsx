@@ -20,8 +20,13 @@ export default function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [loading, setLoading] = useState(true)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [detail, setDetail] = useState<SessionDetail | null>(null)
+  const [loaded, setLoaded] = useState<SessionDetail | null>(null)
   const [error, setError] = useState<string | null>(null)
+
+  // Worked out while rendering rather than cleared in an effect. Clearing it
+  // there took a second render to take hold, and in between the panel showed
+  // the previous upload's tables under the newly selected one's name.
+  const detail = loaded && loaded.session_id === selectedId ? loaded : null
 
   const refresh = useCallback(async () => {
     try {
@@ -34,20 +39,21 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    // `refresh` awaits the request before it sets anything, so nothing is
+    // set during this effect. Fetching once on mount is the case the rule's
+    // own advice calls synchronising with an external system.
+    // oxlint-disable-next-line react/set-state-in-effect
     void refresh()
   }, [refresh])
 
   useEffect(() => {
-    if (!selectedId) {
-      setDetail(null)
-      return
-    }
+    if (!selectedId) return
 
     let active = true
     const read = async () => {
       try {
         const current = await api.getSession(selectedId)
-        if (active) setDetail(current)
+        if (active) setLoaded(current)
         return current.status
       } catch (cause) {
         if (active) setError(message(cause))
