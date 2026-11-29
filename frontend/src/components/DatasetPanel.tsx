@@ -48,8 +48,17 @@ export function DatasetPanel({ session }: Props) {
         )}
       </div>
 
+      {/* Keyed by the upload, so picking a different one builds a fresh
+          panel rather than one still holding the last upload's table, page
+          and offset. Each of those used to be cleared by hand at the top of
+          an effect, which is a render later and one line away from being
+          forgotten when a fourth piece of state is added. */}
       {mode === 'table' ? (
-        <TableExplorer session={session} focusTableId={focusTableId} />
+        <TableExplorer
+          key={session?.session_id ?? 'none'}
+          session={session}
+          focusTableId={focusTableId}
+        />
       ) : (
         <Suspense
           fallback={
@@ -60,6 +69,7 @@ export function DatasetPanel({ session }: Props) {
           }
         >
           <GraphView
+            key={session?.session_id ?? 'none'}
             session={session}
             onViewRows={(tableId) => {
               setFocusTableId(tableId)

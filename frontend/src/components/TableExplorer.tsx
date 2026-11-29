@@ -19,7 +19,7 @@ function message(cause: unknown): string {
 export function TableExplorer({ session, focusTableId }: Props) {
   const [tables, setTables] = useState<DatasetTable[]>([])
   const [selected, setSelected] = useState<DatasetTable | null>(null)
-  const [page, setPage] = useState<RowPage | null>(null)
+  const [loadedPage, setLoadedPage] = useState<RowPage | null>(null)
   const [offset, setOffset] = useState(0)
   const [loadingRows, setLoadingRows] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -27,15 +27,14 @@ export function TableExplorer({ session, focusTableId }: Props) {
   const sessionId = session?.session_id ?? null
   const status = session?.status
 
+  // A page belongs to the table it was read from, so it is worked out here
+  // rather than cleared in an effect. The previous page deliberately stays on
+  // screen while the next one loads; it is only when there is no table at all
+  // that there is no page.
+  const page = selected ? loadedPage : null
+
   useEffect(() => {
-    setSelected(null)
-    setPage(null)
-    setOffset(0)
-    setError(null)
-    if (!sessionId) {
-      setTables([])
-      return
-    }
+    if (!sessionId) return
 
     // Tables only exist once the upload has been parsed, so this re-runs when
     // the status changes rather than only when a different upload is picked.
@@ -62,24 +61,31 @@ export function TableExplorer({ session, focusTableId }: Props) {
     if (!focusTableId) return
     const wanted = tables.find((table) => table.table_id === focusTableId)
     if (wanted) {
+      // Three things choose the table: the fetch picks a default, the user
+      // clicks one, and the graph asks for one. Deriving would need the last
+      // of those to beat the other two, which is this effect written as a
+      // comparison during render -- the same state change, less obviously.
+      // oxlint-disable-next-line react/set-state-in-effect
       setSelected(wanted)
       setOffset(0)
     }
   }, [focusTableId, tables])
 
   useEffect(() => {
-    if (!selected) {
-      setPage(null)
-      return
-    }
+    if (!selected) return
 
     // The previous page stays on screen, dimmed, until the next one arrives —
     // clearing it first would collapse the panel and shift everything below.
     let active = true
+    // A request starting is the external event this flag reports, which is
+    // what an effect is for. The alternative is deriving it from whether the
+    // loaded page matches the current table and offset, and that reads as
+    // loading for ever when the request fails.
+    // oxlint-disable-next-line react/set-state-in-effect
     setLoadingRows(true)
     api
       .getRows(selected.table_id, offset, PAGE_SIZE)
-      .then((result) => active && setPage(result))
+      .then((result) => active && setLoadedPage(result))
       .catch((cause) => active && setError(message(cause)))
       .finally(() => active && setLoadingRows(false))
 

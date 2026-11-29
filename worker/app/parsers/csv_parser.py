@@ -17,6 +17,13 @@ CSV_ENCODING = "utf-8-sig"
 #: pandas names a column with no header ``Unnamed: N``.
 UNNAMED_PREFIX = "Unnamed:"
 
+#: What a delimiter-separated file is usually separated by. Finding one of
+#: these inside the single column a file produced is what tells a file written
+#: with another delimiter from a file that really does hold one column.
+DELIMITERS = ",;\t|"
+
+DELIMITER_NAMES = {",": "a comma", ";": "a semicolon", "\t": "a tab", "|": "a pipe"}
+
 #: Every value is held as an Arrow-backed string, which is what makes the type
 #: decision affordable: the same checks run in Arrow rather than a value at a
 #: time in Python, and a 20MB file of numbers takes about three seconds instead
@@ -127,6 +134,20 @@ class CsvParser(DataFrameParser):
         if any(not name or name.startswith(UNNAMED_PREFIX) for name in names):
             raise FileContentError(f"'{Path(path).name}' has a column with no name")
 
+        # One column means the delimiter never appeared, which is either a file
+        # written with a different one or a file that genuinely holds one
+        # column. Refusing both would reject an ordinary list of codes; the
+        # difference is whether the one name that came out holds a delimiter
+        # of its own.
+        if len(names) == 1:
+            instead = _other_delimiter_in(names[0], delimiter)
+            if instead is not None:
+                raise FileContentError(
+                    f"'{Path(path).name}' has one column, named {names[0]!r}. "
+                    f"That name holds {_delimiter_name(instead)}, so the file was "
+                    f"written with that rather than with {_delimiter_name(delimiter)}"
+                )
+
         duplicates = {name for name in names if names.count(name) > 1}
         if duplicates:
             raise FileContentError(
@@ -214,6 +235,23 @@ def _as_numbers(written: pd.Series) -> ExtensionArray | None:
         return None
 
     return numbers.reindex(written.index).astype("Float64").array
+
+
+def _other_delimiter_in(name: str, delimiter: str) -> str | None:
+    """A delimiter the file looks written with instead, if there is one."""
+    return next(
+        (
+            candidate
+            for candidate in DELIMITERS
+            if candidate != delimiter and candidate in name
+        ),
+        None,
+    )
+
+
+def _delimiter_name(delimiter: str) -> str:
+    """Readable in a message, which a raw tab is not."""
+    return DELIMITER_NAMES.get(delimiter, f"'{delimiter}'")
 
 
 def _is_number(value: str) -> bool:
